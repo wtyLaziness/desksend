@@ -13,6 +13,7 @@
 #include "config/ServerConfig.h"
 
 #include <QDialog>
+#include <functional>
 
 class SettingsDialogButtonBox;
 class QItemSelection;
@@ -26,7 +27,7 @@ class ServerConfigDialog : public QDialog
   Q_OBJECT
 
 public:
-  ServerConfigDialog(QWidget *parent, ServerConfig &config);
+  ServerConfigDialog(QWidget *parent, ServerConfig &config, const std::function<bool()> &confirmSave = {});
   ~ServerConfigDialog() override;
   bool addClient(const QString &clientName);
   void message(const QString &message)
@@ -85,6 +86,7 @@ protected:
   }
 
 private:
+  const std::function<bool()> m_confirmSave;
   void save();
   void cancel();
   void loadFromConfig();

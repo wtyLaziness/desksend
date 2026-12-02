@@ -8,6 +8,7 @@
 
 #pragma once
 #include <QDialog>
+#include <functional>
 
 #include "gui/config/ServerConfig.h"
 
@@ -23,7 +24,7 @@ class SettingsDialog : public QDialog
 
 public:
   void extracted();
-  SettingsDialog(QWidget *parent, const ServerConfig &serverConfig);
+  SettingsDialog(QWidget *parent, const ServerConfig &serverConfig, const std::function<bool()> &confirmSave = {});
   ~SettingsDialog() override;
 
 Q_SIGNALS:
@@ -33,6 +34,7 @@ protected:
   void changeEvent(QEvent *e) override;
 
 private:
+  const std::function<bool()> m_confirmSave;
   void initConnections() const;
   void regenCertificates();
   void browseCertificatePath();

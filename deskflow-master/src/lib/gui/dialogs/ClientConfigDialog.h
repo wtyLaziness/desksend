@@ -7,6 +7,7 @@
 #pragma once
 
 #include <QDialog>
+#include <functional>
 
 class SettingsDialogButtonBox;
 
@@ -23,13 +24,14 @@ class ClientConfigDialog : public QDialog
   Q_OBJECT
 
 public:
-  explicit ClientConfigDialog(QWidget *parent = nullptr);
+  explicit ClientConfigDialog(QWidget *parent = nullptr, const std::function<bool()> &confirmSave = {});
   ~ClientConfigDialog() override;
 
 protected:
   void changeEvent(QEvent *e) override;
 
 private:
+  const std::function<bool()> m_confirmSave;
   /**
    * @brief updateControls update widget enable state
    */

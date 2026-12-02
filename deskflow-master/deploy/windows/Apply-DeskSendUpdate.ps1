@@ -14,7 +14,7 @@ $workRoot = Join-Path ([IO.Path]::GetTempPath()) ('DeskSend-apply-' + [guid]::Ne
 $null = New-Item -ItemType Directory -Path $workRoot
 $logPath = Join-Path $workRoot 'update.log'
 $changed = [Collections.Generic.List[object]]::new()
-$copyStarted = $false
+$attemptedFiles = 0
 $stopped = $false
 $stageRoot = $null
 
@@ -236,8 +236,8 @@ try {
         Copy-Item -LiteralPath $target -Destination $backup
         $changed.Add([pscustomobject]@{ Action='Delete'; Relative=$relative; Target=$target; Backup=$backup; Existed=$true })
     }
-    $copyStarted = $true
     foreach ($file in $changed) {
+        ++$attemptedFiles
         if ($file.Action -eq 'Write') {
             Assert-UpdateFileTarget $file.Target
             $null = New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($file.Target)) -Force
@@ -268,19 +268,23 @@ try {
     $failure = $_.Exception.Message
     Write-UpdateLog ('FAILED: ' + $failure)
     $rollbackErrors = @()
-    if ($copyStarted) {
-        foreach ($file in $changed) {
-            try {
-                Assert-NoReparsePoint $file.Target
-                Assert-NoReparsePoint $file.Backup
-                if ($file.Existed) {
-                    Assert-UpdateFileTarget $file.Target
-                    $null = New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($file.Target)) -Force
-                    Copy-Item -LiteralPath $file.Backup -Destination $file.Target -Force
+    for ($index = $attemptedFiles - 1; $index -ge 0; --$index) {
+        $file = $changed[$index]
+        try {
+            Assert-UpdateFileTarget $file.Target
+            Assert-NoReparsePoint $file.Backup
+            if ($file.Existed) {
+                # 被占用的目标可能从未写入，内容仍与备份一致时无需覆盖。
+                if (Test-Path -LiteralPath $file.Target -PathType Leaf) {
+                    $targetHash = Get-FileHash -LiteralPath $file.Target -Algorithm SHA256 -ErrorAction SilentlyContinue
+                    $backupHash = Get-FileHash -LiteralPath $file.Backup -Algorithm SHA256
+                    if ($targetHash -and $targetHash.Hash -eq $backupHash.Hash) { continue }
                 }
-                elseif (Test-Path -LiteralPath $file.Target -PathType Leaf) { Remove-Item -LiteralPath $file.Target }
-            } catch { $rollbackErrors += $_.Exception.Message }
-        }
+                $null = New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($file.Target)) -Force
+                Copy-Item -LiteralPath $file.Backup -Destination $file.Target -Force
+            }
+            elseif (Test-Path -LiteralPath $file.Target -PathType Leaf) { Remove-Item -LiteralPath $file.Target }
+        } catch { $rollbackErrors += $_.Exception.Message }
     }
     if ($rollbackErrors.Count) {
         Write-UpdateLog ('ROLLBACK_FAILED: ' + ($rollbackErrors -join '; '))

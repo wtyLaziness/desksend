@@ -219,7 +219,7 @@ void UpdateDialog::install()
     }
   }
   const auto helper = m_directory + "/Apply-DeskSendUpdate.ps1";
-  if (!QFile::copy(":/updates/Apply-DeskSendUpdate.ps1", helper)) {
+  if ((QFile::exists(helper) && !QFile::remove(helper)) || !QFile::copy(":/updates/Apply-DeskSendUpdate.ps1", helper)) {
     fail(tr("Unable to prepare updater script."));
     return;
   }

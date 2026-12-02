@@ -23,8 +23,9 @@
 
 using enum ComputerConfig::SwitchCorner;
 
-ServerConfigDialog::ServerConfigDialog(QWidget *parent, ServerConfig &config)
+ServerConfigDialog::ServerConfigDialog(QWidget *parent, ServerConfig &config, const std::function<bool()> &confirmSave)
     : QDialog(parent, Qt::WindowTitleHint | Qt::WindowSystemMenuHint),
+      m_confirmSave(confirmSave),
       ui{std::make_unique<Ui::ServerConfigDialog>()},
       m_columns{Settings::value(Settings::Server::GridWidth).toInt()},
       m_rows{Settings::value(Settings::Server::GridHeight).toInt()},
@@ -70,6 +71,9 @@ void ServerConfigDialog::save()
       return;
     }
   }
+  if (m_confirmSave && !m_confirmSave())
+    return;
+
   // now that the dialog has been accepted, copy the new server config to the
   // original one, which is a reference to the one in MainWindow.
   setOriginalServerConfig(serverConfig());

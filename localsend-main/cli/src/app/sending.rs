@@ -208,7 +208,6 @@ fn collect_path(path: &Path) -> Vec<CollectedPath> {
 /// Collects `picked` and spawns the send task towards `device`. Returns the
 /// state tracking the transfer, or the reason the transfer could not start.
 pub(super) fn spawn_send(
-    ui: &mut Ui,
     identity: Arc<Identity>,
     device: StatefulDevice,
     picked: Vec<PathBuf>,
@@ -216,10 +215,7 @@ pub(super) fn spawn_send(
     events_tx: mpsc::Sender<AppEvent>,
 ) -> Result<SendState, String> {
     let host = dialable_host(&device)?;
-    let (files, paths, total_bytes) = collect_files(ui, picked);
-    if files.is_empty() {
-        return Err("No files selected".to_string());
-    }
+    let (files, paths, total_bytes) = collect_files(picked)?;
     let sources = paths
         .into_iter()
         .map(|(id, path)| (id, FileSource::Path(path)))
@@ -291,34 +287,20 @@ fn spawn_transfer(
 /// Expands and stats picked files/directories into transfer metadata keyed
 /// by a fresh file ID, plus paths under the same IDs and the total byte
 /// count. Entries that are not readable files are skipped with a log line.
-pub(super) fn collect_files(
-    ui: &mut Ui,
-    picked: Vec<PathBuf>,
-) -> (HashMap<String, FileDto>, HashMap<String, PathBuf>, u64) {
+type CollectedFiles = (HashMap<String, FileDto>, HashMap<String, PathBuf>, u64);
+
+pub(super) fn collect_files(picked: Vec<PathBuf>) -> Result<CollectedFiles, String> {
     let mut files = HashMap::new();
     let mut paths = HashMap::new();
     let mut total_bytes = 0u64;
     for collected in picked.iter().flat_map(|path| collect_path(path)) {
-        let (path, file_name) = match collected {
-            Ok(collected) => collected,
-            Err((path, error)) => {
-                ui.log(
-                    Category::Send,
-                    &format!("Skipping unreadable path: {} ({error})", path.display()),
-                );
-                continue;
-            }
-        };
-        let metadata = match std::fs::metadata(&path) {
-            Ok(metadata) if metadata.is_file() => metadata,
-            _ => {
-                ui.log(
-                    Category::Send,
-                    &format!("Skipping unreadable file: {}", path.display()),
-                );
-                continue;
-            }
-        };
+        let (path, file_name) = collected
+            .map_err(|(path, error)| format!("Cannot read {}: {error}", path.display()))?;
+        let metadata = std::fs::metadata(&path)
+            .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+        if !metadata.is_file() {
+            return Err(format!("Not a regular file: {}", path.display()));
+        }
         let id = Uuid::new_v4().to_string();
         total_bytes += metadata.len();
         files.insert(
@@ -337,7 +319,10 @@ pub(super) fn collect_files(
         );
         paths.insert(id, path);
     }
-    (files, paths, total_bytes)
+    if files.is_empty() {
+        return Err("No files selected".to_string());
+    }
+    Ok((files, paths, total_bytes))
 }
 
 impl App {
@@ -432,7 +417,6 @@ impl App {
             return;
         };
         match spawn_send(
-            &mut self.ui,
             self.storage.identity.clone(),
             device,
             picked,
@@ -483,6 +467,16 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn missing_file_fails_the_whole_selection() {
+        let temp = TestDirectory::new("missing");
+        let available = temp.path().join("available.txt");
+        fs::write(&available, b"available").unwrap();
+        let missing = temp.path().join("moved.txt");
+        let error = super::collect_files(vec![available, missing]).unwrap_err();
+        assert!(error.contains("moved.txt"), "{error}");
     }
 
     #[test]

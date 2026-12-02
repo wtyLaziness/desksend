@@ -40,6 +40,21 @@ private Q_SLOTS:
     Settings::setValue(Settings::Core::ProcessMode, Settings::ProcessMode::Desktop);
   }
 
+  void desktopCrashRetriesOnlyWhileRunning()
+  {
+    using enum deskflow::core::ProcessState;
+    ServerConfig config;
+    deskflow::gui::CoreProcess core(config);
+    core.setProcessState(Started);
+    core.onProcessFinished(1, QProcess::CrashExit);
+    QCOMPARE(core.m_processState, RetryPending);
+    QVERIFY(core.m_retryTimer.isActive());
+    core.setProcessState(Stopping);
+    core.onProcessFinished(1, QProcess::CrashExit);
+    QCOMPARE(core.m_processState, Stopped);
+    QVERIFY(!core.m_retryTimer.isActive());
+  }
+
   void serviceStartWaitsForCoreHello()
   {
     QLocalServer endpoint;

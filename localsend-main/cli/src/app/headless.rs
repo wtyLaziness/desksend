@@ -177,7 +177,6 @@ fn start_send(
     }
     match payload {
         Payload::Files(paths) => sending::spawn_send(
-            ui,
             storage.identity.clone(),
             device,
             paths.clone(),

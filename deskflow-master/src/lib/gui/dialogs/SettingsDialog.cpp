@@ -24,8 +24,9 @@
 
 using namespace deskflow::gui;
 
-SettingsDialog::SettingsDialog(QWidget *parent, const ServerConfig &serverConfig)
+SettingsDialog::SettingsDialog(QWidget *parent, const ServerConfig &serverConfig, const std::function<bool()> &confirmSave)
     : QDialog(parent),
+      m_confirmSave(confirmSave),
       ui{std::make_unique<Ui::SettingsDialog>()},
       m_serverConfig(serverConfig),
       m_buttonBox{new SettingsDialogButtonBox(this)}
@@ -220,6 +221,9 @@ void SettingsDialog::updateText()
 
 void SettingsDialog::accept()
 {
+  if (m_confirmSave && !m_confirmSave())
+    return;
+
   Settings::setValue(Settings::Core::Port, ui->sbPort->value());
   Settings::setValue(Settings::Core::Interface, ui->comboInterface->currentData());
   Settings::setValue(Settings::Log::Level, ui->comboLogLevel->currentData());

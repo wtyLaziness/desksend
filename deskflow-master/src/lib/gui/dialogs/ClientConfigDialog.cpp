@@ -12,8 +12,9 @@
 
 #include <QPushButton>
 
-ClientConfigDialog::ClientConfigDialog(QWidget *parent)
+ClientConfigDialog::ClientConfigDialog(QWidget *parent, const std::function<bool()> &confirmSave)
     : QDialog(parent),
+      m_confirmSave(confirmSave),
       ui(new Ui::ClientConfigDialog),
       m_buttonBox{new SettingsDialogButtonBox(this)}
 {
@@ -124,6 +125,9 @@ void ClientConfigDialog::resetToDefault()
 
 void ClientConfigDialog::save()
 {
+  if (m_confirmSave && !m_confirmSave())
+    return;
+
   Settings::setValue(Settings::Client::DynamicConnectionRetry, ui->cbDynamicConnectTime->isChecked());
   Settings::setValue(Settings::Client::LanguageSync, ui->cbLanguageSync->isChecked());
   Settings::setValue(Settings::Client::InvertYScroll, ui->cbYScrollInvert->isChecked());

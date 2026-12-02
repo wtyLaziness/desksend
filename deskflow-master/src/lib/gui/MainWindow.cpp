@@ -44,6 +44,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QInputDialog>
+#include <QLayout>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QMenu>
@@ -58,6 +59,7 @@
 #include <QScreen>
 #include <QScrollBar>
 #include <QSignalBlocker>
+#include <QWindow>
 
 #include <memory>
 
@@ -193,22 +195,60 @@ MainWindow::~MainWindow()
 void MainWindow::restoreWindow()
 {
   auto windowGeometry = Settings::value(Settings::Gui::WindowGeometry).toRect();
-  const auto totalGeometry = QGuiApplication::primaryScreen()->availableGeometry();
-  if (!windowGeometry.isValid()) {
-    adjustSize();
-    windowGeometry = geometry();
-  } else {
+  if (windowGeometry.isValid()) {
+    const auto *screen = QGuiApplication::screenAt(windowGeometry.center());
+    if (!screen)
+      screen = QGuiApplication::primaryScreen();
+    const auto available = screen->availableGeometry();
+    if (!available.contains(windowGeometry)) {
+      windowGeometry.setSize(windowGeometry.size().boundedTo(available.size()));
+      windowGeometry.moveCenter(available.center());
+    }
     setGeometry(windowGeometry);
+  } else {
+    adjustSize();
   }
-  m_expandedSize = geometry().size();
-
-  if (!totalGeometry.contains(windowGeometry)) {
-    QRect screenGeometry = QGuiApplication::primaryScreen()->geometry();
-    move(screenGeometry.center() - rect().center());
-  }
+  m_expandedSize = size();
 
   if (!Settings::value(Settings::Gui::LogExpanded).toBool())
     setFixedSize(size());
+}
+
+void MainWindow::showEvent(QShowEvent *event)
+{
+  QMainWindow::showEvent(event);
+  if (auto *window = windowHandle();
+      window && connect(window, &QWindow::screenChanged, this, &MainWindow::watchDisplay, Qt::UniqueConnection)) {
+    window->installEventFilter(this);
+    connect(window, &QWindow::screenChanged, &m_displayLayoutTimer, qOverload<>(&QTimer::start));
+    watchDisplay(window->screen());
+  }
+}
+
+void MainWindow::watchDisplay(QScreen *screen)
+{
+  disconnect(m_screenGeometryConnection);
+  if (screen) {
+    m_screenGeometryConnection = connect(
+        screen, &QScreen::geometryChanged, &m_displayLayoutTimer, qOverload<>(&QTimer::start)
+    );
+  }
+}
+
+void MainWindow::refreshDisplayLayout()
+{
+  centralWidget()->layout()->invalidate();
+  layout()->invalidate();
+
+  // 收起日志后主窗口会锁定尺寸，计算新布局前先解除限制。
+  if (minimumSize() == maximumSize() && !isMaximized() && !isFullScreen()) {
+    setFixedSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+    adjustSize();
+    setFixedSize(size());
+  } else {
+    layout()->activate();
+  }
+  update();
 }
 
 void MainWindow::setupControls()
@@ -256,6 +296,10 @@ void MainWindow::setupControls()
 // signal is emitted from the thread that owns the receiver's object.
 void MainWindow::connectSlots()
 {
+  // 等 Qt 处理完显示变化，再合并同一轮事件中的布局刷新。
+  m_displayLayoutTimer.setSingleShot(true);
+  connect(&m_displayLayoutTimer, &QTimer::timeout, this, &MainWindow::refreshDisplayLayout);
+
   connect(Settings::instance(), &Settings::serverSettingsChanged, this, &MainWindow::serverConfigSaving);
   connect(Settings::instance(), &Settings::settingsChanged, this, &MainWindow::settingsChanged);
 
@@ -343,7 +387,11 @@ void MainWindow::toggleLogVisible(bool visible)
     return;
   }
 
-  setFixedSize(16777215, 16777215);
+  // 从托盘显示主窗口时，日志面板会同步菜单勾选状态。
+  if (visible == Settings::value(Settings::Gui::LogExpanded).toBool())
+    return;
+
+  setFixedSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
   Settings::setValue(Settings::Gui::LogExpanded, visible);
   if (visible) {
     if (m_logDock->isFloating()) {
@@ -362,7 +410,7 @@ void MainWindow::toggleLogVisible(bool visible)
     }
     setFixedSize(size());
   }
-  Settings::setValue(Settings::Gui::WindowGeometry, geometry());
+  Settings::setValue(Settings::Gui::WindowGeometry, normalGeometry());
 }
 
 void MainWindow::settingsChanged(const QString &key)
@@ -531,7 +579,7 @@ void MainWindow::openGetNewVersionUrl()
 
 void MainWindow::openSettings()
 {
-  auto dialog = SettingsDialog(this, m_serverConfig);
+  auto dialog = SettingsDialog(this, m_serverConfig, [this] { return confirmInterruptActiveTransfers(); });
 
   connect(&dialog, &SettingsDialog::requestRemoveAllSettings, this, &MainWindow::clearSettings, Qt::UniqueConnection);
   if (dialog.exec() == QDialog::Accepted) {
@@ -548,7 +596,8 @@ void MainWindow::openSettings()
 
 void MainWindow::resetCore()
 {
-  m_coreProcess.restart();
+  if (confirmInterruptActiveTransfers())
+    m_coreProcess.restart();
 }
 
 void MainWindow::showMyFingerprint()
@@ -672,7 +721,7 @@ void MainWindow::updateNetworkInfo()
 void MainWindow::serverConnectionConfigureClient(const QString &clientName)
 {
   m_serverConfigDialogVisible = true;
-  ServerConfigDialog dialog(this, m_serverConfig);
+  ServerConfigDialog dialog(this, m_serverConfig, [this] { return confirmInterruptActiveTransfers(); });
   if (dialog.addClient(clientName) && dialog.exec() == QDialog::Accepted) {
     m_coreProcess.restart();
   }
@@ -965,7 +1014,6 @@ bool MainWindow::maybeHideToTray()
     messages::showCloseReminder(this);
     Settings::setValue(Settings::Gui::CloseReminder, false);
   }
-  Settings::setValue(Settings::Gui::WindowGeometry, geometry());
   qDebug() << "hiding to tray";
   hide();
   return true;
@@ -984,7 +1032,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
   }
 
   if (m_saveOnExit) {
-    Settings::setValue(Settings::Gui::WindowGeometry, geometry());
+    Settings::setValue(Settings::Gui::WindowGeometry, normalGeometry());
     Settings::setValue(Settings::Gui::AutoStartCore, m_coreProcess.isStarted());
     if (!m_coreProcess.stopServiceForExit()) {
       QMessageBox::warning(this, kAppName, tr("Windows could not confirm that the DeskSend background service exited."));
@@ -1227,6 +1275,9 @@ void MainWindow::updateFingerprintButton()
 
 void MainWindow::hide()
 {
+  if (isVisible())
+    Settings::setValue(Settings::Gui::WindowGeometry, normalGeometry());
+
 #ifdef Q_OS_MACOS
   macOSNativeHide();
 #else
@@ -1255,6 +1306,11 @@ void MainWindow::changeEvent(QEvent *e)
 
 bool MainWindow::eventFilter(QObject *obj, QEvent *event)
 {
+  if (event->type() == QEvent::DevicePixelRatioChange && obj == windowHandle()) {
+    m_displayLayoutTimer.start();
+    return false;
+  }
+
   if (obj != ui->lineEditName || event->type() != QEvent::KeyPress)
     return false;
   if (const auto keyEvent = static_cast<QKeyEvent *>(event); keyEvent->key() != Qt::Key_Escape)
@@ -1305,7 +1361,7 @@ void MainWindow::updateText()
 
 void MainWindow::showConfigureServer(const QString &message)
 {
-  ServerConfigDialog dialog(this, serverConfig());
+  ServerConfigDialog dialog(this, serverConfig(), [this] { return confirmInterruptActiveTransfers(); });
   dialog.message(message);
   if ((dialog.exec() == QDialog::Accepted) && m_coreProcess.isStarted()) {
     m_coreProcess.restart();
@@ -1314,7 +1370,7 @@ void MainWindow::showConfigureServer(const QString &message)
 
 void MainWindow::showConfigureClient()
 {
-  ClientConfigDialog dialog(this);
+  ClientConfigDialog dialog(this, [this] { return confirmInterruptActiveTransfers(); });
   if (dialog.exec() == QDialog::Accepted) {
     applyConfig();
     if (m_coreProcess.isStarted()) {
@@ -1339,17 +1395,17 @@ void MainWindow::updateComputerName()
 
 void MainWindow::showAndActivate()
 {
-  const auto wasVisible = isVisible();
 #ifdef Q_OS_MACOS
   forceAppActive();
 #endif
-  showNormal();
+  if (isMinimized())
+    setWindowState(windowState() & ~Qt::WindowMinimized);
+  if (!isVisible())
+    show();
   raise();
   activateWindow();
   m_actionRestore->setVisible(false);
   m_actionMinimize->setVisible(true);
-  if (!wasVisible)
-    restoreWindow();
 }
 
 void MainWindow::showHostNameEditor()

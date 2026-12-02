@@ -198,7 +198,7 @@ void CoreProcess::checkExistingProcess()
   client->connectToServer();
 }
 
-void CoreProcess::onProcessFinished(int exitCode, QProcess::ExitStatus)
+void CoreProcess::onProcessFinished(int exitCode, QProcess::ExitStatus status)
 {
   using enum ProcessState;
   m_hasActiveFileTransfers = false;
@@ -208,7 +208,7 @@ void CoreProcess::onProcessFinished(int exitCode, QProcess::ExitStatus)
     m_retryTimer.stop();
   }
 
-  if (exitCode != s_exitSuccess) {
+  if (status == QProcess::NormalExit && exitCode != s_exitSuccess) {
     setProcessState(Stopped);
     if (exitCode == s_exitDuplicate) {
       checkExistingProcess();
@@ -218,7 +218,8 @@ void CoreProcess::onProcessFinished(int exitCode, QProcess::ExitStatus)
     return;
   }
 
-  qDebug("desktop process exited normally");
+  if (status == QProcess::CrashExit)
+    qWarning("desktop process crashed with code: %d", exitCode);
 
   if (const auto wasStarted = m_processState == Started; wasStarted) {
     qDebug("desktop process was running, retrying in %d ms", kRetryDelay);

@@ -14,6 +14,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSystemTrayIcon>
+#include <QTimer>
 #include <QUrl>
 
 #include "VersionChecker.h"
@@ -31,6 +32,8 @@ class QDragEnterEvent;
 class QDropEvent;
 class QMenu;
 class QLocalServer;
+class QScreen;
+class QShowEvent;
 
 class DeskflowApplication;
 class LogDock;
@@ -79,6 +82,7 @@ public:
 
 protected:
   void changeEvent(QEvent *e) override;
+  void showEvent(QShowEvent *event) override;
   void dragEnterEvent(QDragEnterEvent *event) override;
   void dropEvent(QDropEvent *event) override;
   bool eventFilter(QObject *obj, QEvent *event) override;
@@ -137,6 +141,8 @@ private:
   void showConfigureServer(const QString &message);
   void showConfigureClient();
   void restoreWindow();
+  void watchDisplay(QScreen *screen);
+  void refreshDisplayLayout();
   void setupControls();
   void showFirstConnectedMessage();
   void updateStatus();
@@ -179,6 +185,8 @@ private:
   bool m_newClientPromptShowing = false;
   bool m_serverConfigDialogVisible = false;
   QSize m_expandedSize = QSize();
+  QTimer m_displayLayoutTimer;
+  QMetaObject::Connection m_screenGeometryConnection;
   void confirmPeerFingerprint(const QString &fingerprint, bool isClient);
   QQueue<QPair<QString, bool>> m_pendingFingerprints;
   bool m_confirmingFingerprint = false;
