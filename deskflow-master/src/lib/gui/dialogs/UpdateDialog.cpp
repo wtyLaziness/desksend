@@ -219,7 +219,11 @@ void UpdateDialog::install()
     }
   }
   const auto helper = m_directory + "/Apply-DeskSendUpdate.ps1";
-  if ((QFile::exists(helper) && !QFile::remove(helper)) || !QFile::copy(":/updates/Apply-DeskSendUpdate.ps1", helper)) {
+  QFile resource(":/updates/Apply-DeskSendUpdate.ps1");
+  const QByteArray script = resource.open(QIODevice::ReadOnly) ? resource.readAll() : QByteArray{};
+  QSaveFile helperFile(helper);
+  if (script.isEmpty() || script.size() != resource.size() || !helperFile.open(QIODevice::WriteOnly) ||
+      helperFile.write(script) != script.size() || !helperFile.commit()) {
     fail(tr("Unable to prepare updater script."));
     return;
   }
