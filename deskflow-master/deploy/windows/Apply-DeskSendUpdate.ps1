@@ -110,7 +110,9 @@ try {
         }
         $stopped = $true
         $msiLogPath = Join-Path $workRoot 'msi-install.log'
-        $msiArgs = "/i `"$Archive`" INSTALL_ROOT=`"$installRoot`" /passive /norestart /l*v `"$msiLogPath`""
+        # Windows Installer 需要反斜杠路径，Qt 传入的路径使用正斜杠。
+        $msiPath = (Get-Item -LiteralPath $Archive).FullName
+        $msiArgs = "/i `"$msiPath`" INSTALL_ROOT=`"$installRoot`" /passive /norestart /l*v `"$msiLogPath`""
         $msiProc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -WindowStyle Normal -Wait -PassThru
         if ($msiProc.ExitCode -ne 0 -and $msiProc.ExitCode -ne 3010) {
             throw ('MSI 更新安装失败（退出码 ' + $msiProc.ExitCode + '），详见 ' + $msiLogPath)

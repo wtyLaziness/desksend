@@ -82,6 +82,11 @@ jobs:
               if (!(Test-Path -LiteralPath (Join-Path $appDir $file) -PathType Leaf)) { throw "MSI is missing $file" }
             }
             if (Test-Path -LiteralPath (Join-Path $appDir 'settings/Deskflow.conf')) { throw 'MSI activates portable mode' }
+            # 使用与 Qt 更新界面相同的路径格式，覆盖安装脚本到 msiexec 的调用。
+            $qtMsiPath = $msiPath.Replace('\', '/')
+            $hash = (Get-FileHash -LiteralPath $msiPath -Algorithm SHA256).Hash
+            & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ../deploy/windows/Apply-DeskSendUpdate.ps1 -InstallDir $appDir -Archive $qtMsiPath -ExpectedHash $hash -Msi -NoRestart
+            if ($LASTEXITCODE -ne 0) { throw 'DeskSend MSI updater failed with a Qt-style package path' }
             Start-Service DeskSend
             $service = Get-CimInstance Win32_Service -Filter "Name = 'DeskSend'"
             $daemon = Get-Process -Id $service.ProcessId
