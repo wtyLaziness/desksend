@@ -40,6 +40,7 @@
 #include <utility>
 
 #if defined(_WIN32)
+#include <QScopeGuard>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -60,6 +61,21 @@
 namespace deskflow {
 
 namespace {
+
+void startLocalSendProcess(QProcess *process, const QString &program, const QStringList &arguments)
+{
+#if defined(_WIN32)
+  // 损坏的 EXE 可让 CreateProcessW 等待无人操作的系统错误框。仅在当前线程启动传输组件期间禁用该对话框。
+  DWORD previousMode = 0;
+  const bool changed = SetThreadErrorMode(GetThreadErrorMode() | SEM_FAILCRITICALERRORS, &previousMode);
+  const auto restore = qScopeGuard([changed, previousMode] {
+    if (changed) {
+      SetThreadErrorMode(previousMode, nullptr);
+    }
+  });
+#endif
+  process->start(program, arguments);
+}
 
 uint64_t nowMs()
 {
@@ -2232,7 +2248,7 @@ void InProcessDropExecutor::startReceiverInternal(const std::vector<std::string>
       "FileDropBridge: starting headless receiver: %s %s", cliPath.toStdString().c_str(),
       args.join(' ').toStdString().c_str()
   );
-  proc->start(cliPath, args);
+  startLocalSendProcess(proc, cliPath, args);
 }
 
 void InProcessDropExecutor::stopReceiver()
@@ -2681,7 +2697,7 @@ void InProcessDropExecutor::processNextSendJob()
 
   LOG_INFO("FileDropBridge: spawning %s %s", cliPath.toStdString().c_str(), args.join(' ').toStdString().c_str());
   inactivityTimer->start(inactivityMs);
-  proc->start(cliPath, args);
+  startLocalSendProcess(proc, cliPath, args);
 }
 
 void InProcessDropExecutor::cancelActiveSend(QProcess *process)
