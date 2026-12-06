@@ -72,7 +72,9 @@ async fn closing_stdin_stops_only_the_parent_managed_receiver() {
             for endpoint in endpoints {
                 let err = TcpStream::connect_timeout(&endpoint, Duration::from_secs(2))
                     .expect_err("receiver still accepts connections after exit");
-                assert_eq!(err.kind(), ErrorKind::ConnectionRefused, "{endpoint}: {err}");
+                // Windows 的回环连接可能在系统返回拒绝前先达到连接时限。
+                assert!(matches!(err.kind(), ErrorKind::ConnectionRefused | ErrorKind::TimedOut),
+                        "{endpoint}: {err}");
             }
         } else {
             for endpoint in endpoints {
