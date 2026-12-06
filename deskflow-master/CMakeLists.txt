@@ -40,47 +40,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Fallback for when git can not be found
-set(DESKFLOW_VERSION_MAJOR 1)
-set(DESKFLOW_VERSION_MINOR 27)
-set(DESKFLOW_VERSION_PATCH 0)
-set(DESKFLOW_VERSION_TWEAK 0)
-
-# Get the version from git if it's a git repository
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/.git)
-  find_package(Git)
-  if(GIT_FOUND)
-    execute_process(
-      COMMAND ${GIT_EXECUTABLE} rev-parse --short=8 HEAD
-      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-      OUTPUT_VARIABLE GIT_SHA_SHORT
-      ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
-    execute_process(
-      COMMAND ${GIT_EXECUTABLE} describe --long --match v* --always
-      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-      OUTPUT_VARIABLE GITREV
-      ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
-    string(FIND "${GITREV}" "v" isRev)
-    if(NOT ${isRev} EQUAL -1)
-      string(REGEX MATCH [0-9]+ MAJOR ${GITREV})
-      string(REGEX MATCH \\.[0-9]+ MINOR ${GITREV})
-      string(REPLACE "." "" MINOR "${MINOR}")
-      string(REGEX MATCH [0-9]+\- PATCH ${GITREV})
-      string(REPLACE "-" "" PATCH "${PATCH}")
-      string(REGEX MATCH \-[0-9]+\- TWEAK ${GITREV})
-      string(REPLACE "-" "" TWEAK "${TWEAK}")
-      set(DESKFLOW_VERSION_MAJOR ${MAJOR})
-      set(DESKFLOW_VERSION_MINOR ${MINOR})
-      set(DESKFLOW_VERSION_PATCH ${PATCH})
-      set(DESKFLOW_VERSION_TWEAK ${TWEAK})
-    else()
-      set(DESKFLOW_VERSION_TWEAK "9999")
-    endif()
-    unset(GITREV)
-  endif()
-endif()
+include(cmake/DeskSendVersion.cmake)
+include(cmake/BuildRevision.cmake)
 
 #generate vcpkg file if needed
 if(WIN32)
@@ -89,8 +50,6 @@ if(WIN32)
     endif()
     configure_file(cmake/vcpkg.json.in ${CMAKE_SOURCE_DIR}/vcpkg.json @ONLY)
 endif()
-
-include(cmake/DeskSendVersion.cmake)
 
 #Define our project
 project(
@@ -107,12 +66,6 @@ set(CMAKE_PROJECT_VENDOR "${CMAKE_PROJECT_PROPER_NAME} Devs")
 set(CMAKE_PROJECT_COPYRIGHT "(C) 2024-2026 Deskflow Developers")
 set(CMAKE_PROJECT_CONTACT "https://github.com/wtyLaziness/desksend-releases")
 set(CMAKE_PROJECT_REV_FQDN "org.deskflow.deskflow")
-
-#Unset the vars used in the project call
-unset(DESKFLOW_VERSION_MAJOR)
-unset(DESKFLOW_VERSION_MINOR)
-unset(DESKFLOW_VERSION_PATCH)
-unset(DESKFLOW_VERSION_TWEAK)
 
 message(STATUS "Building ${CMAKE_PROJECT_NAME}-${CMAKE_PROJECT_VERSION}")
 

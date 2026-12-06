@@ -50,6 +50,7 @@ public:
    * @param langName The language name must be an is 639-1 name
    */
   static void setLanguage(const QString &langName);
+  static void previewLanguage(const QString &langName);
 
   /**
    * @brief detectLanguages Detect new language files

@@ -86,7 +86,7 @@ private:
   using WaitingClients = std::deque<ClientProxy *>;
   using ClientSockets = std::set<IDataSocket *>;
 
-  IListenSocket *m_listen;
+  IListenSocket *m_listen = nullptr;
   std::unique_ptr<ISocketFactory> m_socketFactory;
   NewClients m_newClients;
   WaitingClients m_waitingClients;

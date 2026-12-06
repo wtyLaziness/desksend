@@ -141,6 +141,14 @@ QString I18N::currentLanguage()
 
 void I18N::setLanguage(const QString &langName)
 {
+  if (!instance()->m_translations.contains(langName))
+    return;
+  Settings::setValue(Settings::Core::Language, langName);
+  previewLanguage(langName);
+}
+
+void I18N::previewLanguage(const QString &langName)
+{
   if (langName == instance()->m_currentLang) {
     return;
   }
@@ -150,7 +158,6 @@ void I18N::setLanguage(const QString &langName)
   }
 
   instance()->m_currentLang = langName;
-  Settings::setValue(Settings::Core::Language, langName);
 
   for (const auto &translation : std::as_const(instance()->m_currentTranslations))
     QCoreApplication::removeTranslator(translation);

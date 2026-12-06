@@ -6,7 +6,7 @@
 
 #include "ComputerNameValidator.h"
 
-#include <QRegularExpression>
+#include "common/ComputerName.h"
 
 namespace validators {
 
@@ -17,10 +17,7 @@ ComputerNameValidator::ComputerNameValidator(const QString &message) : IStringVa
 
 bool ComputerNameValidator::validate(const QString &input) const
 {
-  static const auto s_nameValidator =
-      QRegularExpression(QStringLiteral("^[\\w\\._-]{0,255}$"), QRegularExpression::CaseInsensitiveOption);
-  auto match = s_nameValidator.match(input);
-  return match.hasMatch();
+  return deskflow::isValidComputerName(input.toStdString());
 }
 
 } // namespace validators

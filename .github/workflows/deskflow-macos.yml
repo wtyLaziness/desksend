@@ -8,6 +8,7 @@ name: deskflow-macos
       - "localsend-main/**"
       - "THIRD_PARTY_NOTICES.md"
       - "scripts/package-release.py"
+      - "scripts/test-transfer-loopback.py"
       - ".github/workflows/deskflow-macos.yml"
   pull_request:
     paths:
@@ -15,6 +16,7 @@ name: deskflow-macos
       - "localsend-main/**"
       - "THIRD_PARTY_NOTICES.md"
       - "scripts/package-release.py"
+      - "scripts/test-transfer-loopback.py"
       - ".github/workflows/deskflow-macos.yml"
 
 jobs:
@@ -41,119 +43,7 @@ jobs:
       - name: Test headless file transfer over loopback
         working-directory: localsend-main
         timeout-minutes: 8
-        run: |
-          python3 - <<'PY'
-          import hashlib
-          import os
-          from pathlib import Path
-          import re
-          import subprocess
-          import tempfile
-          import time
-
-          cli = "./target/release/localsend-cli"
-
-          def wait_for(receiver, log, predicate, timeout):
-              deadline = time.monotonic() + timeout
-              while time.monotonic() < deadline:
-                  output = log.read_text(encoding="utf-8", errors="replace")
-                  if match := predicate(output):
-                      return match
-                  if receiver.poll() is not None:
-                      raise RuntimeError(f"Receiver exited with {receiver.returncode}")
-                  time.sleep(0.1)
-              raise TimeoutError(f"Receiver condition not met within {timeout}s")
-
-          def transfer(root, files, authenticated=False, hex_paths=False):
-              root.mkdir()
-              dest = root / "received"
-              dest.mkdir()
-              rx_log = root / "receiver.log"
-              tx_log = root / "sender.log"
-              rx_env = dict(os.environ, XDG_CONFIG_HOME=str(root / "rx-config"))
-              tx_env = dict(os.environ, XDG_CONFIG_HOME=str(root / "tx-config"))
-              rx_args = [cli, "--port", "0", "--destination", str(dest),
-                         "receive", "--auto-accept-from", "127.0.0.1"]
-              tx_args = [cli, "--port", "0", "send"]
-              sender_input = None
-              token = "e2e-secret-token-1234"
-              if authenticated:
-                  rx_args.append("--auth-stdin")
-                  tx_args.extend(["--pin-stdin", "--paths-stdin"])
-                  paths = [str(path) for path in files]
-                  if hex_paths:
-                      rx_args.append("--received-paths-hex")
-                      tx_args.extend(["--paths-stdin-hex", "--cancel-stdin"])
-                      paths = [path.encode("utf-8").hex() for path in paths]
-                  sender_input = "\n".join([token, *paths]) + ("\n\n" if hex_paths else "\n")
-              else:
-                  tx_args.extend(map(str, files))
-
-              total = sum(path.stat().st_size for path in files)
-              with rx_log.open("w", encoding="utf-8") as output:
-                  receiver = subprocess.Popen(
-                      rx_args, env=rx_env, text=True, stdout=output,
-                      stderr=subprocess.STDOUT,
-                      stdin=subprocess.PIPE if authenticated else subprocess.DEVNULL,
-                  )
-                  try:
-                      ready = wait_for(
-                          receiver, rx_log,
-                          lambda log: re.search(r"^LOCALSEND_RECEIVER_READY port=([1-9]\d*) ", log, re.MULTILINE),
-                          30,
-                      )
-                      tx_args[4:4] = ["--to", f"127.0.0.1:{ready.group(1)}"]
-                      if authenticated:
-                          receiver.stdin.write(f"GRANT {token}\n")
-                          receiver.stdin.flush()
-                      with tx_log.open("w", encoding="utf-8") as sender_output:
-                          subprocess.run(
-                              tx_args, env=tx_env, input=sender_input, text=True,
-                              stdout=sender_output, stderr=subprocess.STDOUT,
-                              timeout=120, check=True,
-                          )
-                      if f"SEND_PROGRESS:{total}:{total}" not in tx_log.read_text(encoding="utf-8"):
-                          raise AssertionError("Missing final send byte progress")
-                      wait_for(
-                          receiver, rx_log,
-                          lambda log: re.search(rf"RECEIVE_PROGRESS:[^:\n]+:{total}:{total}(?:\n|$)", log),
-                          15,
-                      )
-                      if hex_paths:
-                          expected_records = {f"RECEIVED_FILE_HEX:{str(dest / p.name).encode('utf-8').hex()}" for p in files}
-                          wait_for(receiver, rx_log, lambda log: expected_records.issubset(log.splitlines()), 15)
-                      for path in files:
-                          expected = path.read_bytes()
-                          actual = (dest / path.name).read_bytes()
-                          if hashlib.sha256(expected).digest() != hashlib.sha256(actual).digest() or expected != actual:
-                              raise AssertionError(f"Received content mismatch for {path.name}")
-                  finally:
-                      if receiver.poll() is None:
-                          receiver.terminate()
-                      try:
-                          receiver.wait(timeout=5)
-                      except subprocess.TimeoutExpired:
-                          receiver.kill()
-                          receiver.wait(timeout=5)
-                      if receiver.stdin is not None:
-                          receiver.stdin.close()
-                      for log in (rx_log, tx_log):
-                          if log.exists():
-                              print(f"--- {log.name} ---", flush=True)
-                              print(log.read_text(encoding="utf-8", errors="replace"), flush=True)
-
-          with tempfile.TemporaryDirectory(prefix="localsend-e2e-") as tmp:
-              root = Path(tmp)
-              files = [root / "first.txt", root / "second.txt", root / "large.bin"]
-              files[0].write_text("hello from desksend", encoding="utf-8")
-              files[1].write_text("second file 12345", encoding="utf-8")
-              files[2].write_bytes(bytes(range(256)) * (32 * 1024 * 1024 // 256))
-              transfer(root / "plain", files)
-              transfer(root / "authenticated", files[:2], authenticated=True)
-              special = root / "line\r\nbreak.txt"
-              special.write_bytes(b"line-break path")
-              transfer(root / "hex-paths", [special], authenticated=True, hex_paths=True)
-          PY
+        run: python3 ../scripts/test-transfer-loopback.py
       - name: Install macOS build dependencies
         run: brew install ninja openssl@3
       - uses: jurplel/install-qt-action@v4
@@ -163,7 +53,7 @@ jobs:
       - name: Configure CMake
         working-directory: deskflow-master
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON -DSKIP_BUILD_TESTS=ON \
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON -DSKIP_BUILD_TESTS=ON -DDESKSEND_BUILD_REVISION="$GITHUB_SHA" \
             -DBUILD_INSTALLER=ON \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
             -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \

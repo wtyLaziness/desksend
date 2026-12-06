@@ -12,6 +12,8 @@
 #include "deskflow/FileDropBridge.h"
 
 #include <QByteArray>
+#include <QCoreApplication>
+#include <QPointer>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -80,8 +82,18 @@ void CoreIpcServer::processCommand(QLocalSocket *clientSocket, const QString &co
           }
           paths.push_back(path.toStdString());
         }
+        const auto reportFailure = [server = QPointer<CoreIpcServer>(this), requester = QPointer<QLocalSocket>(clientSocket)] {
+          if (auto *app = QCoreApplication::instance()) {
+            QMetaObject::invokeMethod(app, [server, requester] {
+              auto *socket = requester.data();
+              if (server && socket && socket->state() == QLocalSocket::ConnectedState) {
+                server->writeToClientSocket(socket, QStringLiteral("error=sendFilesFailed"));
+              }
+            }, Qt::QueuedConnection);
+          }
+        };
         if (target.isString() && !target.toString().isEmpty() && !target.toString().contains(QChar::Null) &&
-            !paths.empty() && FileDropBridge::instance().requestDirectFileSend(target.toString().toStdString(), paths)) {
+            !paths.empty() && FileDropBridge::instance().requestDirectFileSend(target.toString().toStdString(), paths, reportFailure)) {
           writeToClientSocket(clientSocket, QStringLiteral("ok"));
           return;
         }

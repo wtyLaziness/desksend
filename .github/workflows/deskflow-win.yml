@@ -2,9 +2,9 @@ name: deskflow-win
 on:
   workflow_dispatch:
   push:
-    paths: ["deskflow-master/**", "localsend-main/**", "scripts/package-release.py", "THIRD_PARTY_NOTICES.md", ".github/workflows/deskflow-win.yml"]
+    paths: ["deskflow-master/**", "localsend-main/**", "scripts/**", "THIRD_PARTY_NOTICES.md", ".github/workflows/deskflow-win.yml"]
   pull_request:
-    paths: ["deskflow-master/**", "localsend-main/**", "scripts/package-release.py", "THIRD_PARTY_NOTICES.md", ".github/workflows/deskflow-win.yml"]
+    paths: ["deskflow-master/**", "localsend-main/**", "scripts/**", "THIRD_PARTY_NOTICES.md", ".github/workflows/deskflow-win.yml"]
 jobs:
   build:
     runs-on: windows-latest
@@ -12,7 +12,8 @@ jobs:
       DOTNET_ROLL_FORWARD: LatestMajor
     steps:
       - uses: actions/checkout@v4
-      - run: python -m py_compile scripts/package-release.py
+      - name: Test portable package assembly
+        run: python -m unittest discover -s scripts/tests -v
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -47,7 +48,8 @@ jobs:
         working-directory: deskflow-master
         run: >
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          -DBUILD_INSTALLER=ON -DBUILD_TESTS=ON
+          -DBUILD_INSTALLER=ON -DBUILD_TESTS=ON -DSKIP_BUILD_TESTS=ON
+          -DDESKSEND_BUILD_REVISION="$env:GITHUB_SHA"
           -DDESKSEND_LOCALSEND_CLI="$env:GITHUB_WORKSPACE/localsend-main/target/release/localsend-cli.exe"
           -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
       - name: Build

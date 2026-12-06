@@ -412,6 +412,8 @@ deskflow::Computer *ServerApp::createComputer()
       new XWindowsComputer(qPrintable(Settings::value(Settings::Core::Display).toString()), true, getEvents()),
       getEvents()
   );
+#else
+  throw DisplayOpenFailureException(QStringLiteral("X11 support is disabled in this build and no Wayland session was detected"));
 #endif
 #endif // end os check
 }

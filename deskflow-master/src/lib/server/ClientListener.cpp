@@ -109,7 +109,6 @@ void ClientListener::stop()
     client = getNextClient();
   }
 
-  m_events->removeHandler(ListenSocketConnecting, m_listen);
   cleanupListenSocket();
   cleanupClientSockets();
 }
@@ -178,11 +177,13 @@ void ClientListener::handleClientAccepted(IDataSocket *socket)
   LOG_INFO("accepted client connection");
 
   // filter socket messages, including a packetizing filter
-  deskflow::IStream *stream = new PacketStreamFilter(m_events, socket, false);
+  auto stream = std::make_unique<PacketStreamFilter>(m_events, socket);
+  m_clientSockets.erase(socket);
   assert(m_server != nullptr);
 
   // create proxy for unknown client
-  auto *client = new ClientProxyUnknown(stream, 30.0, m_server, m_events);
+  auto *client = new ClientProxyUnknown(stream.get(), 30.0, m_server, m_events);
+  stream.release();
 
   m_newClients.insert(client);
 
@@ -191,15 +192,7 @@ void ClientListener::handleClientAccepted(IDataSocket *socket)
     handleUnknownClient(client);
   });
   m_events->addHandler(EventTypes::ClientProxyUnknownFailure, client, [this, client](const auto &) {
-    auto *filter = dynamic_cast<StreamFilter *>(client->getStream());
-    IDataSocket *socket = nullptr;
-    if (filter && !filter->adoptedStream()) {
-      socket = dynamic_cast<IDataSocket *>(filter->getStream());
-    }
     removeUnknownClient(client);
-    if (socket) {
-      removeClientSocket(socket);
-    }
   });
 }
 
@@ -237,14 +230,7 @@ void ClientListener::handleClientDisconnected(ClientProxy *client)
       m_waitingClients.erase(i);
       m_events->removeHandler(EventTypes::ClientProxyDisconnected, client);
 
-      // pull out the socket before deleting the client so
-      // we know which socket we no longer need
-      const auto *filter = dynamic_cast<StreamFilter *>(client->getStream());
-      auto *socket = filter && !filter->adoptedStream() ? dynamic_cast<IDataSocket *>(filter->getStream()) : nullptr;
       delete client;
-      if (socket)
-        removeClientSocket(socket);
-
       break;
     }
   }
@@ -270,7 +256,11 @@ void ClientListener::removeClientSocket(IDataSocket *socket)
 
 void ClientListener::cleanupListenSocket()
 {
-  delete m_listen;
+  if (m_listen) {
+    m_events->removeHandler(EventTypes::ListenSocketConnecting, m_listen);
+    delete m_listen;
+    m_listen = nullptr;
+  }
 }
 
 void ClientListener::cleanupClientSockets()

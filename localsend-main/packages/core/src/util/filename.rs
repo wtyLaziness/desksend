@@ -206,6 +206,18 @@ pub fn sanitize_path(path: &str, rules: Rules) -> String {
     sanitize(last, rules)
 }
 
+/// 为已清理的文件名添加重名序号，保留扩展名并遵守单项长度上限。
+pub fn numbered_name(name: &str, number: u32) -> String {
+    let suffix = format!(" ({number})");
+    let budget = MAX_LEN - suffix.len();
+    let (stem, ext) = name.rfind('.')
+        .filter(|&i| i > 0 && name.len() - i + name.chars().next().unwrap().len_utf8() <= budget)
+        .map_or((name, ""), |i| name.split_at(i));
+    // 扩展名本身过长时保留完整文件名的前缀，再加序号。
+    let end = stem.floor_char_boundary((budget - ext.len()).min(stem.len()));
+    format!("{}{suffix}{ext}", &stem[..end])
+}
+
 /// Returns the reserved device name `name` starts with, if its stem (the part
 /// before the first `.`) is reserved.
 fn reserved_prefix(name: &str) -> Option<&'static str> {
@@ -236,6 +248,14 @@ fn truncate_bytes(value: &mut String, max: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_names_keep_the_suffix_with_a_long_extension_or_dot_file() {
+        let long = format!("a.{}", "b".repeat(253));
+        assert_eq!(numbered_name(&long, 1), format!("a.{} (1)", "b".repeat(249)));
+        assert_eq!(numbered_name(".hidden", 2), ".hidden (2)");
+        assert_eq!(numbered_name("photo.jpg", 3), "photo (3).jpg");
+    }
 
     #[test]
     fn test_replaces_illegal_characters() {

@@ -8,6 +8,7 @@
  */
 
 #include "MainWindow.h"
+#include "common/ComputerName.h"
 #include "ui_MainWindow.h"
 
 #include "Diagnostic.h"
@@ -492,12 +493,6 @@ void MainWindow::startCore()
     return;
   }
 
-  // Save current IP state when server starts
-  if (m_coreProcess.mode() == CoreMode::Server && Settings::value(Settings::Core::Interface).toString().isEmpty()) {
-    m_serverStartIPs = NetworkMonitor::validAddresses();
-    m_serverStartSuggestedIP = m_serverStartIPs.isEmpty() ? "" : m_serverStartIPs.first();
-  }
-
   m_actionStartCore->setVisible(false);
   m_actionRestartCore->setVisible(true);
   m_coreProcess.start();
@@ -623,9 +618,14 @@ void MainWindow::coreModeToggled(bool checked)
 
   qDebug() << QStringLiteral("change mode to: %1").arg(QVariant::fromValue(mode).toString());
 
-  if (m_coreProcess.isStarted() && m_coreProcess.mode() != mode)
-    m_coreProcess.stop();
-  m_coreProcess.setMode(mode);
+  const auto previousMode = m_coreProcess.mode();
+  if (!m_coreProcess.switchMode(mode, [this] { return confirmInterruptActiveTransfers(); })) {
+    const QSignalBlocker blockServer(ui->rbModeServer);
+    const QSignalBlocker blockClient(ui->rbModeClient);
+    ui->rbModeServer->setChecked(previousMode == CoreMode::Server);
+    ui->rbModeClient->setChecked(previousMode == CoreMode::Client);
+    return;
+  }
 
   Settings::setValue(Settings::Core::CoreMode, mode);
   Settings::save();
@@ -664,7 +664,7 @@ void MainWindow::updateModeControls()
 void MainWindow::updateModeControlLabels()
 {
   const bool isServer = m_coreProcess.mode() == CoreMode::Server;
-  const bool isStarted = m_coreProcess.isStarted();
+  const bool isStarted = m_coreProcess.processState() != ProcessState::Stopped;
 
   QString startText;
   QString stopText;
@@ -1196,6 +1196,11 @@ void MainWindow::dropEvent(QDropEvent *event)
 void MainWindow::coreProcessStateChanged(ProcessState state)
 {
   using enum ProcessState;
+  if (state == Starting && m_coreProcess.mode() == CoreMode::Server) {
+    const auto bound = Settings::value(Settings::Core::Interface).toString();
+    m_serverStartIPs = bound.isEmpty() ? NetworkMonitor::validAddresses() : QStringList{bound};
+    m_serverStartSuggestedIP = m_serverStartIPs.value(0);
+  }
   updateStatus();
   if (state == Started) {
     qDebug() << "recording that core has started";
@@ -1230,6 +1235,7 @@ void MainWindow::coreProcessStateChanged(ProcessState state)
     m_actionRestartCore->setVisible(false);
     m_actionStopCore->setEnabled(false);
   }
+  toggleCanRunCore(canRunCore());
   updateModeControlLabels();
 }
 
@@ -1435,7 +1441,8 @@ void MainWindow::setHostName()
   if (isServer)
     existingComputer = serverConfig().computerExists(text);
 
-  if (!ui->lineEditName->hasAcceptableInput() || text.isEmpty() || existingComputer) {
+  if (!ui->lineEditName->hasAcceptableInput() || !deskflow::isValidComputerName(text.toStdString()) ||
+      existingComputer) {
     blockSignals(true);
     ui->lineEditName->setText(computerName);
     blockSignals(false);
@@ -1491,11 +1498,15 @@ void MainWindow::daemonIpcClientConnectionFailed()
 
 void MainWindow::toggleCanRunCore(bool enableButtons)
 {
-  const bool isStarted = m_coreProcess.isStarted();
-  ui->btnToggleCore->setEnabled(enableButtons);
-  ui->btnRestartCore->setEnabled(enableButtons && isStarted);
-  m_actionStartCore->setEnabled(enableButtons);
-  m_actionStopCore->setEnabled(enableButtons && isStarted);
+  const auto state = m_coreProcess.processState();
+  const bool canStart = enableButtons && state == ProcessState::Stopped;
+  const bool canStop = state == ProcessState::Started || state == ProcessState::Starting ||
+                       state == ProcessState::RetryPending;
+  ui->btnToggleCore->setEnabled(canStart || canStop);
+  ui->btnRestartCore->setEnabled(canStop);
+  m_actionRestartCore->setEnabled(canStop);
+  m_actionStartCore->setEnabled(canStart);
+  m_actionStopCore->setEnabled(canStop);
 }
 
 void MainWindow::remoteHostChanged(const QString &newRemoteHost)
@@ -1520,7 +1531,7 @@ void MainWindow::updateIpLabel(const QStringList &addresses)
   const bool serverStarted = m_coreProcess.isStarted();
   const bool fixedIP = !Settings::value(Settings::Core::Interface).toString().isEmpty();
 
-  if (!fixedIP && addresses.isEmpty() && !serverStarted || (serverStarted && m_serverStartSuggestedIP.isEmpty())) {
+  if ((!fixedIP && addresses.isEmpty() && !serverStarted) || (serverStarted && m_serverStartSuggestedIP.isEmpty())) {
     ui->lblIpAddresses->setText(colorText.arg(palette().linkVisited().color().name(), tr("No IP Detected")));
     ui->lblIpAddresses->setToolTip(tr("Unable to detect an IP address. Check your network connection is active."));
     return;
@@ -1529,18 +1540,11 @@ void MainWindow::updateIpLabel(const QStringList &addresses)
   QString labelText = fixedIP ? tr("Using IP: ") : tr("Suggested IP: ");
   QString toolTipText = tr("<p>If connecting via the hostname fails, try %1</p>");
 
-  const bool filterIpList = (serverStarted || fixedIP);
-  const QRegularExpression ipListFilter(filterIpList ? QStringLiteral("(%1)").arg(m_serverStartIPs.join("|")) : "");
-  const QStringList ipList = addresses.filter(ipListFilter);
-
-  bool IPValid = true;
-  if (filterIpList && (m_serverStartSuggestedIP != m_currentIpAddress) || !ipList.contains(m_serverStartSuggestedIP)) {
-    IPValid = !ipList.isEmpty();
-  }
-
-  if (IPValid) {
-    m_currentIpAddress = ipList.first();
-    labelText.append(m_currentIpAddress);
+  const QStringList ipList = (serverStarted || fixedIP)
+                                 ? NetworkMonitor::matchingAddresses(addresses, m_serverStartIPs)
+                                 : addresses;
+  if (!ipList.isEmpty()) {
+    labelText.append(ipList.first());
   } else {
     labelText.append(colorText.arg(palette().linkVisited().color().name(), m_serverStartSuggestedIP));
     toolTipText.append(tr("\nA bound IP is now invalid, you may need to restart the server."));
@@ -1599,5 +1603,5 @@ bool MainWindow::canRunCore() const
   const auto mode = m_coreProcess.mode();
   const bool isServer = mode == Settings::CoreMode::Server;
   const bool isClient = mode == Settings::CoreMode::Client;
-  return ((isServer || isClient) && (isClient && !ui->cbHostname->currentText().isEmpty()) || isServer);
+  return isServer || (isClient && !ui->cbHostname->currentText().isEmpty());
 }

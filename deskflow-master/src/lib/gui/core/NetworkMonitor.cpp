@@ -52,6 +52,16 @@ void NetworkMonitor::stopMonitoring()
   m_isMonitoring = false;
 }
 
+QStringList NetworkMonitor::matchingAddresses(const QStringList &available, const QStringList &bound)
+{
+  QStringList matching;
+  for (const auto &address : available) {
+    if (bound.contains(address))
+      matching.append(address);
+  }
+  return matching;
+}
+
 QStringList NetworkMonitor::validAddresses()
 {
   QList<QHostAddress> physicalIP4;

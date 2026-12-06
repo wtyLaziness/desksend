@@ -18,6 +18,8 @@
 #include <QStringList>
 #include <QTimer>
 
+#include <functional>
+
 class CoreProcessTests;
 
 namespace deskflow::gui {
@@ -50,6 +52,7 @@ public:
   void start(std::optional<ProcessMode> processMode = std::nullopt);
   void stop(std::optional<ProcessMode> processMode = std::nullopt);
   void restart();
+  bool switchMode(Settings::CoreMode next, const std::function<bool()> &confirmInterrupt);
   bool stopServiceForExit();
   void cleanup();
   void applyLogLevel();
@@ -157,6 +160,7 @@ private:
   std::optional<ProcessMode> m_lastProcessMode = std::nullopt;
   QMetaObject::Connection m_pendingDaemonCommand;
   QTimer m_retryTimer;
+  bool m_restartAfterStop = false;
   deskflow::gui::ipc::CoreIpcClient *m_coreIpcClient = nullptr;
   deskflow::gui::ipc::DaemonIpcClient *m_daemonIpcClient = nullptr;
   FileTail *m_daemonFileTail = nullptr;

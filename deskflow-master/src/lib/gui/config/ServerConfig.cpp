@@ -262,16 +262,6 @@ void ServerConfig::addClient(const QString &clientName)
   m_computers.addComputerByPriority(Computer(clientName));
 }
 
-void ServerConfig::setConfigFile(const QString &configFile) const
-{
-  Settings::setValue(Settings::Server::ExternalConfigFile, configFile);
-}
-
-void ServerConfig::setUseExternalConfig(bool useExternalConfig) const
-{
-  Settings::setValue(Settings::Server::ExternalConfig, useExternalConfig);
-}
-
 bool ServerConfig::findComputerName(const QString &name, int &index)
 {
   bool found = false;

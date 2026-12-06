@@ -14,6 +14,7 @@
 #include <QDir>
 #include <QFile>
 #include <QProcess>
+#include <QSemaphore>
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -283,6 +284,22 @@ private Q_SLOTS:
     const QString tarGzConflict =
         QString::fromStdString(deskflow::FileDropBridge::uniqueDestinationPath(dstDir, "archive.tar.gz"));
     QCOMPARE(QFileInfo(tarGzConflict).fileName(), QStringLiteral("archive.tar (1).gz"));
+
+    // 255 字节名称在已有同名文件时仍能落盘，并保留扩展名和完整字符。
+    const auto prefix = QStringLiteral("界").repeated(82);
+    const auto longName = prefix + QStringLiteral("🌳x.txt");
+    QCOMPARE(longName.toUtf8().size(), qsizetype{255});
+    QFile existing(tempDir.filePath(longName));
+    QVERIFY(existing.open(QIODevice::WriteOnly));
+    existing.close();
+    const auto renamed = [&](const QString &name) {
+      return QString::fromStdString(deskflow::FileDropBridge::uniqueDestinationPath(dstDir, name.toStdString()));
+    };
+    QFile firstConflict(renamed(longName));
+    QCOMPARE(QFileInfo(firstConflict).fileName(), prefix + QStringLiteral(" (1).txt"));
+    QVERIFY(firstConflict.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+    firstConflict.close();
+    QCOMPARE(QFileInfo(renamed(longName)).fileName(), prefix + QStringLiteral(" (2).txt"));
 
     // Nested relative path creates parent dir and avoids collision
     const QString nestedPath =
@@ -1677,6 +1694,62 @@ private Q_SLOTS:
     executor.execute({deskflow::DropAgentCommandType::StopReceiver});
   }
 
+  void clientDragRoute_disconnectWaitsForInFlightWrite()
+  {
+    QSemaphore writing, releaseWrite, closing, closed;
+    int writes = 0;
+    deskflow::FileDropBridge::ClientDragRoute route([&](uint32_t, const std::string &) {
+      ++writes;
+      writing.release();
+      releaseWrite.acquire();
+    });
+    std::thread writer([&] { route.send(1, "before disconnect"); });
+    writing.acquire();
+    std::thread closer([&] {
+      closing.release();
+      route.disconnect();
+      closed.release();
+    });
+    closing.acquire();
+    const auto closedDuringWrite = closed.tryAcquire(1, 25);
+    releaseWrite.release();
+    writer.join();
+    closer.join();
+    QVERIFY(!closedDuringWrite);
+    // 若断线后仍会调用旧回调，让它返回并由计数断言报错。
+    releaseWrite.release();
+    route.send(1, "after disconnect");
+    QCOMPARE(writes, 1);
+  }
+
+  void dropAgent_replaysOnlyLatestReceiverAndUndeliveredGrants()
+  {
+    using namespace deskflow;
+    using Type = DropAgentCommandType;
+    DropAgentReceiverState state;
+    DropAgentCommand start{Type::StartReceiver};
+    start.items = {"10.0.0.2"};
+    DropAgentCommand grant{Type::ReceiverAuthCommand};
+    grant.text = "GRANT old";
+    QVERIFY(state.record(start, false, 1));
+    QVERIFY(state.record(grant, false, 2));
+    QVERIFY(state.record({Type::StopReceiver}, false, 3));
+    start.items = {"10.0.0.3"};
+    QVERIFY(state.record(start, false, 4));
+    grant.text = "GRANT new";
+    QVERIFY(state.record(grant, false, 5));
+    QVERIFY(!state.record({Type::SendFiles}, false, 6));
+    QCOMPARE(state.restore(7), (std::vector<DropAgentCommand>{start, grant}));
+    QCOMPARE(state.restore(8), std::vector<DropAgentCommand>{start});
+    grant.text = "GRANT delivered";
+    QVERIFY(state.record(grant, true, 9));
+    QCOMPARE(state.restore(10), std::vector<DropAgentCommand>{start});
+    QVERIFY(state.record(grant, false, 11));
+    QCOMPARE(state.restore(12 + ReceiverAuthCache::kDefaultTtlMs), std::vector<DropAgentCommand>{start});
+    QVERIFY(state.record({Type::StopReceiver}, false, 14 + ReceiverAuthCache::kDefaultTtlMs));
+    QVERIFY(state.restore(15 + ReceiverAuthCache::kDefaultTtlMs).empty());
+  }
+
   void inProcessDropExecutor_capsConsecutiveEarlyReceiverFailures()
   {
     QTemporaryDir tempDir;
@@ -1704,7 +1777,7 @@ private Q_SLOTS:
     deskflow::InProcessDropExecutor executor(false);
     deskflow::DropAgentCommand startCmd;
     startCmd.type = deskflow::DropAgentCommandType::StartReceiver;
-    startCmd.items = {"10.0.0.2"};
+    startCmd.items = {"fe80::1%3"};
     executor.execute(startCmd);
 
     const QString countPath = tempDir.filePath(QStringLiteral("fail_count.txt"));
@@ -1722,6 +1795,39 @@ private Q_SLOTS:
     QCOMPARE(launchCount(), expectedLaunches);
     QVERIFY(!executor.m_receiverDesired);
     QCOMPARE(executor.overlayFor(true).phase(), deskflow::TransferStatusOverlay::Phase::Finished);
+
+    // 故障消失后，相同主机可以重启，恢复后重复请求不再重启。
+    qputenv("DESKSEND_TEST_MOCK_CLI_MODE", "receiver_stay_ready");
+    executor.execute(startCmd);
+    QFile healthy(tempDir.filePath(QStringLiteral("healthy.flag")));
+    QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(healthy).size() > 0, 5000);
+    QVERIFY(healthy.open(QIODevice::ReadOnly));
+    QCOMPARE(healthy.readAll(), QByteArray("fe80::1%3"));
+    healthy.close();
+    QVERIFY(executor.m_receiverDesired);
+    const auto generation = executor.m_receiverGeneration;
+    executor.execute(startCmd);
+    QCOMPARE(executor.m_receiverGeneration, generation);
+    executor.execute({deskflow::DropAgentCommandType::StopReceiver});
+
+    // 文件存在但不能启动时，同样允许在修复程序后用原主机重试。
+    QVERIFY(healthy.remove());
+    QFile broken(tempDir.filePath(QStringLiteral("broken.exe")));
+    QVERIFY(broken.open(QIODevice::WriteOnly));
+    broken.write("#!/nonexistent/desksend-test-interpreter\n");
+    broken.close();
+#ifndef _WIN32
+    QVERIFY(broken.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+#endif
+    qputenv("DESKSEND_LOCALSEND_CLI", broken.fileName().toUtf8());
+    executor.execute(startCmd);
+    QTRY_VERIFY_WITH_TIMEOUT(!executor.m_receiverDesired, 5000);
+    QCOMPARE(executor.m_receiverRestartAttempt, 0);
+    qputenv("DESKSEND_LOCALSEND_CLI", QCoreApplication::applicationFilePath().toUtf8());
+    executor.execute(startCmd);
+    QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(healthy).size() > 0, 5000);
+    QVERIFY(executor.m_receiverDesired);
+    executor.execute({deskflow::DropAgentCommandType::StopReceiver});
   }
 
   void inProcessDropExecutor_interruptedSendAdvancesQueue_data()
@@ -2014,7 +2120,9 @@ private Q_SLOTS:
     const auto receiverState = std::make_shared<RecordedExecutorState>();
     startClient(clientState);
     bridge.setServerClientProxies({&clientA, &clientB});
-    QVERIFY(bridge.requestDirectFileSend("unknown", files));
+    int failureCount = 0;
+    const auto failed = [&] { ++failureCount; };
+    QVERIFY(bridge.requestDirectFileSend("unknown", files, failed));
     QVERIFY(bridge.requestDirectFileSend("clientB", otherFiles));
     QCOMPARE(uplink.size(), size_t{2});
     std::string cancelledId;
@@ -2039,10 +2147,27 @@ private Q_SLOTS:
 
     useExecutor(clientState);
     bridge.onClientReceiveDragInfo(1, clientA.dragMessages[0].second);
+    QCOMPARE(failureCount, 1);
+    bridge.onClientReceiveDragInfo(1, clientA.dragMessages[0].second);
+    QCOMPARE(failureCount, 1);
     bridge.onClientReceiveDragInfo(1, serializeDirectSendGrantMessage(cancelledId, "stale-token", "10.0.0.3"));
     QCOMPARE(clientState->countCommands(Command::SendFiles), size_t{0});
     bridge.onClientReceiveDragInfo(1, clientA.dragMessages[1].second);
     checkSend(*clientState, "10.0.0.3", token, otherFiles);
+    // 主机未回复、迟到的授权、断线和重复取消均只结算一次。
+    QVERIFY(bridge.requestDirectFileSend("clientB", files, failed, std::chrono::milliseconds(50)));
+    std::string timedOut;
+    QVERIFY(parseDirectSendRequestMessage(uplink.back().second, timedOut, targetPeer));
+    QTRY_COMPARE_WITH_TIMEOUT(failureCount, 2, 2000);
+    bridge.onClientReceiveDragInfo(1, serializeDirectSendGrantMessage(timedOut, "late", "10.0.0.3"));
+    QCOMPARE(failureCount, 2);
+    QVERIFY(bridge.requestDirectFileSend("clientB", files, failed));
+    const auto oldRoute = bridge.m_clientDragSender;
+    bridge.setClientDragMessageSender({});
+    QCOMPARE(failureCount, 3);
+    const auto sentBefore = uplink.size();
+    oldRoute->send(1, "stale");
+    QCOMPARE(uplink.size(), sentBefore);
     bridge.onClientReceiveDragInfo(1, clientA.dragMessages[1].second);
     QCOMPARE(clientState->countCommands(Command::SendFiles), size_t{1});
     bridge.onClientReceiveDragInfo(1, "DESKSEND_DROP:invalid,2");
@@ -2062,6 +2187,24 @@ int runMockLocalSendCli()
   const QString mode = qEnvironmentVariable("DESKSEND_TEST_MOCK_CLI_MODE");
   const QString dirPath = qEnvironmentVariable("DESKSEND_TEST_MOCK_CLI_DIR");
   QDir dir(dirPath);
+
+  if (mode == QLatin1String("receiver_stay_ready")) {
+    QFile ready(dir.filePath(QStringLiteral("healthy.flag")));
+    if (!ready.open(QIODevice::WriteOnly)) {
+      return 1;
+    }
+    const auto args = QCoreApplication::arguments();
+    const auto index = args.indexOf(QStringLiteral("--auto-accept-from"));
+    if (index < 0 || index + 1 >= args.size()) {
+      return 1;
+    }
+    ready.write(args.at(index + 1).toUtf8());
+    ready.close();
+    std::cout << "LOCALSEND_RECEIVER_READY port=53318" << std::endl;
+    std::string line;
+    while (std::getline(std::cin, line)) {}
+    return 0;
+  }
 
   if (mode == QLatin1String("receiver_fail_early")) {
     QFile f(dir.filePath(QStringLiteral("fail_count.txt")));

@@ -52,6 +52,8 @@ public:
    */
   static QStringList validAddresses();
 
+  static QStringList matchingAddresses(const QStringList &available, const QStringList &bound);
+
   /**
    * @brief Check if a network interface is virtual
    * @param interfaceName Network interface name

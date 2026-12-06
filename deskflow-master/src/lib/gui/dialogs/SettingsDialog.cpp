@@ -17,6 +17,8 @@
 #include "gui/core/NetworkMonitor.h"
 #include "gui/widgets/SettingsDialogButtonBox.h"
 
+#include <algorithm>
+
 #include <QComboBox>
 #include <QDir>
 #include <QFileDialog>
@@ -27,6 +29,7 @@ using namespace deskflow::gui;
 SettingsDialog::SettingsDialog(QWidget *parent, const ServerConfig &serverConfig, const std::function<bool()> &confirmSave)
     : QDialog(parent),
       m_confirmSave(confirmSave),
+      m_originalLanguage(I18N::currentLanguage()),
       ui{std::make_unique<Ui::SettingsDialog>()},
       m_serverConfig(serverConfig),
       m_buttonBox{new SettingsDialogButtonBox(this)}
@@ -109,14 +112,13 @@ void SettingsDialog::initConnections() const
   connect(ui->groupService, &QGroupBox::toggled, this, &SettingsDialog::updateControls);
   connect(ui->btnClearAllSettings, &QPushButton::clicked, this, &SettingsDialog::resetAllSettings);
   connect(ui->btnTlsRegenCert, &QPushButton::clicked, this, &SettingsDialog::regenCertificates);
-  connect(ui->comboTlsKeyLength, &QComboBox::currentIndexChanged, this, &SettingsDialog::updateRequestedKeySize);
   connect(ui->btnTlsCertPath, &QPushButton::clicked, this, &SettingsDialog::browseCertificatePath);
   connect(ui->btnBrowseLog, &QPushButton::clicked, this, &SettingsDialog::browseLogPath);
   connect(ui->groupLogToFile, &QGroupBox::toggled, this, &SettingsDialog::setLogToFile);
   connect(ui->comboLogLevel, &QComboBox::currentIndexChanged, this, &SettingsDialog::logLevelChanged);
   connect(ui->comboLanguage, &QComboBox::currentTextChanged, this, [](const QString &lang) {
     const auto shortName = I18N::nativeTo639Name(lang);
-    I18N::setLanguage(shortName);
+    I18N::previewLanguage(shortName);
   });
 
   // Connect modifiable controls
@@ -148,9 +150,9 @@ void SettingsDialog::initConnections() const
 
 void SettingsDialog::regenCertificates()
 {
-  if (TlsUtility::generateCertificate()) {
+  const auto certificate = ui->lineTlsCertPath->text();
+  if (TlsUtility::generateCertificate(certificate, ui->comboTlsKeyLength->currentText().toInt())) {
     QMessageBox::information(this, tr("TLS Certificate Regenerated"), tr("TLS certificate regenerated successfully."));
-    const auto certificate = Settings::value(Settings::Security::Certificate).toString();
     updateKeyLengthOnFile(certificate);
   }
 }
@@ -239,7 +241,9 @@ void SettingsDialog::accept()
   Settings::setValue(Settings::Gui::CloseToTray, ui->rbCloseToTray->isChecked());
   Settings::setValue(Settings::Gui::SymbolicTrayIcon, ui->rbIconMono->isChecked());
   Settings::setValue(Settings::Security::CheckPeers, ui->cbRequireClientCert->isChecked());
-  Settings::setValue(Settings::Core::Language, I18N::nativeTo639Name(ui->comboLanguage->currentText()));
+  const auto language = I18N::nativeTo639Name(ui->comboLanguage->currentText());
+  if (language != m_originalLanguage)
+    I18N::setLanguage(language);
   Settings::setValue(Settings::Log::GuiDebug, ui->cbGuiDebug->isChecked());
   Settings::setValue(Settings::Gui::ShowVersionInTitle, ui->cbShowVersion->isChecked());
   Settings::setValue(Settings::Core::EnableEnterCommand, ui->cbRunEnterCommand->isChecked());
@@ -257,40 +261,53 @@ void SettingsDialog::accept()
   QDialog::accept();
 }
 
+void SettingsDialog::done(int result)
+{
+  if (result == QDialog::Rejected)
+    I18N::previewLanguage(m_originalLanguage);
+  QDialog::done(result);
+}
+
 void SettingsDialog::loadFromConfig()
 {
-  ui->sbPort->setValue(Settings::value(Settings::Core::Port).toInt());
-  ui->comboLogLevel->setCurrentIndex(
-      ui->comboLogLevel->findData(Settings::logLevelText(), Qt::UserRole, Qt::MatchFixedString)
-  );
-  ui->groupLogToFile->setChecked(Settings::value(Settings::Log::ToFile).toBool());
-  ui->lineLogFilename->setText(Settings::value(Settings::Log::File).toString());
-  ui->cbPreventSleep->setChecked(Settings::value(Settings::Core::PreventSleep).toBool());
-  ui->cbElevateDaemon->setChecked(Settings::value(Settings::Daemon::Elevate).toBool());
-  ui->cbAutoUpdate->setChecked(Settings::value(Settings::Gui::AutoUpdateCheck).toBool());
-  ui->cbGuiDebug->setChecked(Settings::value(Settings::Log::GuiDebug).toBool());
-  ui->cbShowVersion->setChecked(Settings::value(Settings::Gui::ShowVersionInTitle).toBool());
-  ui->cbRunEnterCommand->setChecked(Settings::value(Settings::Core::EnableEnterCommand).toBool());
-  ui->cbRunExitCommand->setChecked(Settings::value(Settings::Core::EnableExitCommand).toBool());
-  ui->lineCommandEnter->setText(Settings::value(Settings::Core::ComputerEnterCommand).toString());
-  ui->lineCommandExit->setText(Settings::value(Settings::Core::ComputerExitCommand).toString());
+  loadSettings(false);
+}
 
-  const auto processMode = Settings::value(Settings::Core::ProcessMode).value<Settings::ProcessMode>();
+void SettingsDialog::loadSettings(bool defaults)
+{
+  const auto read = defaults ? &Settings::defaultValue : &Settings::value;
+  ui->sbPort->setValue(read(Settings::Core::Port).toInt());
+  ui->comboLogLevel->setCurrentIndex(
+      ui->comboLogLevel->findData(read(Settings::Log::Level).toString(), Qt::UserRole, Qt::MatchFixedString)
+  );
+  ui->groupLogToFile->setChecked(read(Settings::Log::ToFile).toBool());
+  ui->lineLogFilename->setText(read(Settings::Log::File).toString());
+  ui->cbPreventSleep->setChecked(read(Settings::Core::PreventSleep).toBool());
+  ui->cbElevateDaemon->setChecked(read(Settings::Daemon::Elevate).toBool());
+  ui->cbAutoUpdate->setChecked(read(Settings::Gui::AutoUpdateCheck).toBool());
+  ui->cbGuiDebug->setChecked(read(Settings::Log::GuiDebug).toBool());
+  ui->cbShowVersion->setChecked(read(Settings::Gui::ShowVersionInTitle).toBool());
+  ui->cbRunEnterCommand->setChecked(read(Settings::Core::EnableEnterCommand).toBool());
+  ui->cbRunExitCommand->setChecked(read(Settings::Core::EnableExitCommand).toBool());
+  ui->lineCommandEnter->setText(read(Settings::Core::ComputerEnterCommand).toString());
+  ui->lineCommandExit->setText(read(Settings::Core::ComputerExitCommand).toString());
+
+  const auto processMode = read(Settings::Core::ProcessMode).value<Settings::ProcessMode>();
   ui->groupService->setChecked(processMode == Settings::ProcessMode::Service);
 
   if (!deskflow::platform::isWindows())
     ui->groupService->setVisible(false);
 
-  if (Settings::value(Settings::Gui::SymbolicTrayIcon).toBool())
+  if (read(Settings::Gui::SymbolicTrayIcon).toBool())
     ui->rbIconMono->setChecked(true);
   else
     ui->rbIconColorful->setChecked(true);
 
-  const auto autoHide = Settings::value(Settings::Gui::Autohide).toBool();
+  const auto autoHide = read(Settings::Gui::Autohide).toBool();
   ui->rbAutoHide->setChecked(autoHide);
   ui->rbShowOnStart->setChecked(!autoHide);
 
-  const auto closeToTray = Settings::value(Settings::Gui::CloseToTray).toBool();
+  const auto closeToTray = read(Settings::Gui::CloseToTray).toBool();
   ui->rbCloseToTray->setChecked(closeToTray);
   ui->rbExitOnClose->setChecked(!closeToTray);
 
@@ -298,35 +315,18 @@ void SettingsDialog::loadFromConfig()
       ui->comboLogLevel->currentIndex() > static_cast<int>(LogLevel::Level::Info)
   );
 
-  ui->comboInterface->setCurrentText(Settings::value(Settings::Core::Interface).toString());
-  if (ui->comboInterface->currentIndex() <= 0) {
-    ui->comboInterface->setCurrentIndex(0);
-    m_interfaceSetOnLoad = false;
-  } else {
-    m_interfaceSetOnLoad = true;
-  }
-
-  qDebug() << "load from config done";
-
-  updateControls();
-}
-
-void SettingsDialog::updateTlsControls()
-{
-  const auto certificate = Settings::value(Settings::Security::Certificate).toString();
-  if (QFile(certificate).exists()) {
+  const auto interfaceIndex = ui->comboInterface->findData(read(Settings::Core::Interface));
+  ui->comboInterface->setCurrentIndex(std::max(0, interfaceIndex));
+  const auto certificate = read(Settings::Security::Certificate).toString();
+  if (QFile::exists(certificate))
     updateKeyLengthOnFile(certificate);
-  }
-
-  ui->comboTlsKeyLength->setCurrentText(Settings::value(Settings::Security::KeySize).toString());
-
+  ui->comboTlsKeyLength->setCurrentText(read(Settings::Security::KeySize).toString());
   ui->lineTlsCertPath->setText(certificate);
-  ui->cbRequireClientCert->setChecked(Settings::value(Settings::Security::CheckPeers).toBool());
-  ui->groupSecurity->setChecked(TlsUtility::isEnabled());
-
-  ui->groupSecurity->setEnabled(Settings::isWritable());
-
-  updateTlsControlsEnabled();
+  ui->cbRequireClientCert->setChecked(read(Settings::Security::CheckPeers).toBool());
+  ui->groupSecurity->setChecked(read(Settings::Security::TlsEnabled).toBool());
+  ui->comboLanguage->setCurrentText(I18N::toNativeName(defaults ? QStringLiteral("en") : m_originalLanguage));
+  updateControls();
+  setButtonBoxEnabledButtons();
 }
 
 void SettingsDialog::updateTlsControlsEnabled()
@@ -406,14 +406,8 @@ void SettingsDialog::updateControls()
 
   ui->widgetLogFilename->setEnabled(writable && logToFile);
 
-  updateTlsControls();
-}
-
-void SettingsDialog::updateRequestedKeySize() const
-{
-  if (ui->comboTlsKeyLength->currentText() == Settings::value(Settings::Security::KeySize).toString())
-    return;
-  Settings::setValue(Settings::Security::KeySize, ui->comboTlsKeyLength->currentText());
+  ui->groupSecurity->setEnabled(writable);
+  updateTlsControlsEnabled();
 }
 
 void SettingsDialog::logLevelChanged()
@@ -424,9 +418,9 @@ void SettingsDialog::logLevelChanged()
 bool SettingsDialog::isModified() const
 {
   const auto processMode = Settings::value(Settings::Core::ProcessMode).value<Settings::ProcessMode>();
-  const bool ignoreInterface = !m_interfaceSetOnLoad && (ui->comboInterface->currentIndex() == 0);
 
-  bool modified =
+  return
+      (ui->comboInterface->currentData().toString() != Settings::value(Settings::Core::Interface).toString()) ||
       (ui->sbPort->value() != Settings::value(Settings::Core::Port).toInt()) ||
       (ui->comboLogLevel->currentData() != Settings::logLevelText()) ||
       (ui->groupLogToFile->isChecked() != Settings::value(Settings::Log::ToFile).toBool()) ||
@@ -448,11 +442,7 @@ bool SettingsDialog::isModified() const
       (ui->cbRunExitCommand->isChecked() != Settings::value(Settings::Core::EnableExitCommand).toBool()) ||
       (ui->lineCommandEnter->text() != Settings::value(Settings::Core::ComputerEnterCommand).toString()) ||
       (ui->lineCommandExit->text() != Settings::value(Settings::Core::ComputerExitCommand).toString()) ||
-      (I18N::nativeTo639Name(ui->comboLanguage->currentText()) != Settings::value(Settings::Core::Language).toString());
-
-  if (!ignoreInterface)
-    modified = modified || ui->comboInterface->currentText() != Settings::value(Settings::Core::Interface).toString();
-  return modified;
+      (I18N::nativeTo639Name(ui->comboLanguage->currentText()) != m_originalLanguage);
 }
 
 bool SettingsDialog::isDefault() const
@@ -490,48 +480,7 @@ bool SettingsDialog::isDefault() const
 
 void SettingsDialog::resetToDefault()
 {
-  ui->sbPort->setValue(Settings::defaultValue(Settings::Core::Port).toInt());
-  ui->comboLogLevel->setCurrentIndex(
-      static_cast<int>(LogLevel::fromOption(Settings::defaultValue(Settings::Log::Level).toString()))
-  );
-  ui->groupLogToFile->setChecked(Settings::defaultValue(Settings::Log::ToFile).toBool());
-  ui->lineLogFilename->setText(Settings::defaultValue(Settings::Log::File).toString());
-  ui->cbPreventSleep->setChecked(Settings::defaultValue(Settings::Core::PreventSleep).toBool());
-  ui->cbElevateDaemon->setChecked(Settings::defaultValue(Settings::Daemon::Elevate).toBool());
-  ui->cbAutoUpdate->setChecked(Settings::defaultValue(Settings::Gui::AutoUpdateCheck).toBool());
-  ui->cbGuiDebug->setChecked(Settings::defaultValue(Settings::Log::GuiDebug).toBool());
-  ui->cbShowVersion->setChecked(Settings::defaultValue(Settings::Gui::ShowVersionInTitle).toBool());
-  ui->cbRunEnterCommand->setChecked(Settings::defaultValue(Settings::Core::EnableEnterCommand).toBool());
-  ui->cbRunExitCommand->setChecked(Settings::defaultValue(Settings::Core::EnableExitCommand).toBool());
-  ui->lineCommandEnter->setText(Settings::defaultValue(Settings::Core::ComputerEnterCommand).toString());
-  ui->lineCommandExit->setText(Settings::defaultValue(Settings::Core::ComputerExitCommand).toString());
-
-  const auto autoHide = Settings::defaultValue(Settings::Gui::Autohide).toBool();
-  ui->rbCloseToTray->setChecked(autoHide);
-  ui->rbExitOnClose->setChecked(!autoHide);
-
-  const auto closeToTray = Settings::defaultValue(Settings::Gui::CloseToTray).toBool();
-  ui->rbCloseToTray->setChecked(closeToTray);
-  ui->rbExitOnClose->setChecked(!closeToTray);
-
-  const auto processMode = Settings::defaultValue(Settings::Core::ProcessMode).value<Settings::ProcessMode>();
-  ui->groupService->setChecked(processMode == Settings::ProcessMode::Service);
-
-  if (!deskflow::platform::isWindows())
-    ui->groupService->setVisible(false);
-
-  if (Settings::defaultValue(Settings::Gui::SymbolicTrayIcon).toBool())
-    ui->rbIconMono->setChecked(true);
-  else
-    ui->rbIconColorful->setChecked(true);
-
-  ui->lblDebugWarning->setVisible(false);
-
-  ui->comboInterface->setCurrentIndex(0);
-
-  qDebug() << "reset to default values";
-  updateControls();
-  setButtonBoxEnabledButtons();
+  loadSettings(true);
 }
 
 void SettingsDialog::setButtonBoxEnabledButtons() const

@@ -73,8 +73,6 @@ private:
   {
     m_computers.append(computer);
   }
-  void setConfigFile(const QString &configFile) const;
-  void setUseExternalConfig(bool useExternalConfig) const;
   HotkeyList &hotkeys()
   {
     return m_Hotkeys;

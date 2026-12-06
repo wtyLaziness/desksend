@@ -124,9 +124,16 @@ CoreProcess::CoreProcess(const ServerConfig &serverConfig)
 
   connect(m_daemonIpcClient, &ipc::DaemonIpcClient::connected, this, &CoreProcess::daemonIpcClientConnected);
   connect(m_daemonIpcClient, &ipc::DaemonIpcClient::connectionFailed, this, [this] {
-    if (m_lastProcessMode == ProcessMode::Service && m_processState == ProcessState::Starting) {
+    if (m_lastProcessMode != ProcessMode::Service)
+      return;
+    if (m_processState == ProcessState::Starting) {
       stop(ProcessMode::Service);
       Q_EMIT error(Error::StartFailed);
+    } else if (m_processState == ProcessState::Stopping) {
+      // 未发送停止命令时保留原运行状态，允许用户重试，也不启动第二个核心。
+      disconnect(m_pendingDaemonCommand);
+      m_restartAfterStop = false;
+      setProcessState(ProcessState::Started);
     }
   });
   connect(
@@ -323,8 +330,8 @@ void CoreProcess::stopForegroundProcess()
     return;
   }
 
-  if (!m_process) {
-    qCritical("not stopping core desktop process, no process to stop");
+  if (!m_process || m_process->state() == QProcess::NotRunning) {
+    setProcessState(ProcessState::Stopped);
     return;
   }
 
@@ -335,8 +342,8 @@ void CoreProcess::stopForegroundProcess()
 
     // Fallback: if the core doesn't confirm shutdown via IPC within the
     // timeout, force-terminate it so we never hang in the Stopping state.
-    QTimer::singleShot(kRetryDelay, this, [this] {
-      if (m_processState != ProcessState::Stopping) {
+    QTimer::singleShot(kRetryDelay, this, [this, process = QPointer<QProcess>(m_process)] {
+      if (!process || m_process != process.data() || m_processState != ProcessState::Stopping) {
         return;
       }
 
@@ -437,8 +444,9 @@ void CoreProcess::handleLogLines(const QString &text)
 
 void CoreProcess::start(std::optional<ProcessMode> processModeOption)
 {
-  if (m_processState == ProcessState::Started || m_processState == ProcessState::Starting) {
-    qCritical("not starting core process, already started");
+  if ((m_processState != ProcessState::Stopped && m_processState != ProcessState::RetryPending) ||
+      (m_process && m_process->state() != QProcess::NotRunning)) {
+    qDebug("waiting for the existing core process to finish");
     return;
   }
 
@@ -476,9 +484,17 @@ void CoreProcess::start(std::optional<ProcessMode> processModeOption)
 
   setConnectionState(ConnectionState::Connecting);
 
+  m_restartAfterStop = false;
   if (processMode == ProcessMode::Desktop) {
+    if (m_process) {
+      disconnect(m_process, nullptr, this, nullptr);
+      m_process->deleteLater();
+    }
     m_process = new QProcess(this);
-    connect(m_process, &QProcess::finished, this, &CoreProcess::onProcessFinished, Qt::UniqueConnection);
+    connect(m_process, &QProcess::finished, this, [this, process = m_process](int code, QProcess::ExitStatus status) {
+      if (m_process == process)
+        onProcessFinished(code, status);
+    });
     connect(
         m_process, &QProcess::readyReadStandardOutput, this, &CoreProcess::onProcessReadyReadStandardOutput,
         Qt::UniqueConnection
@@ -585,10 +601,12 @@ void CoreProcess::connectCoreIpc(bool serviceStart)
 void CoreProcess::stop(std::optional<ProcessMode> processModeOption)
 {
   QMutexLocker locker(&m_processMutex);
+  m_restartAfterStop = false;
+  m_retryTimer.stop();
   m_hasActiveFileTransfers = false;
 
   const auto currentMode = Settings::value(Settings::Core::ProcessMode).value<ProcessMode>();
-  const auto processMode = processModeOption.value_or(currentMode);
+  const auto processMode = processModeOption.value_or(m_lastProcessMode.value_or(currentMode));
 
   qInfo("stopping core process (%s mode)", qPrintable(processModeToString(processMode)));
 
@@ -622,47 +640,36 @@ void CoreProcess::stop(std::optional<ProcessMode> processModeOption)
   setConnectionState(ConnectionState::Disconnected);
 }
 
+bool CoreProcess::switchMode(Settings::CoreMode next, const std::function<bool()> &confirmInterrupt)
+{
+  if (m_mode == next)
+    return true;
+  if (m_processState != ProcessState::Stopped) {
+    if (hasActiveFileTransfers() && !confirmInterrupt())
+      return false;
+    stop(m_lastProcessMode);
+  }
+  setMode(next);
+  return true;
+}
+
 void CoreProcess::restart()
 {
   qDebug("restarting core process");
 
-  const auto processMode = Settings::value(Settings::Core::ProcessMode).value<ProcessMode>();
-
-  const bool waitForProcess = m_process && m_process->state() != QProcess::ProcessState::NotRunning;
-
-  if (waitForProcess) {
-    qInfo("waiting for current desktop core to exit before restarting");
-
-    connect(
-        m_process, &QProcess::finished, this,
-        [this](int, QProcess::ExitStatus) {
-          qInfo("desktop core exited, restarting");
-          start();
-        },
-        Qt::SingleShotConnection
-    );
-  }
-
-  if (m_lastProcessMode != std::nullopt && m_lastProcessMode != processMode) {
-    const auto debugMessage =
-        QStringLiteral("process mode changed to %1, stopping %2 process")
-            .arg(processModeToString(processMode), processModeToString(m_lastProcessMode.value()));
-    qDebug().noquote() << debugMessage;
-    stop(m_lastProcessMode);
-  } else {
-    // in service mode: though there is technically no need to stop the service
-    // before restarting it, it does make for cleaner process state tracking,
-    // especially if something goes wrong with starting the service.
-    stop();
-  }
-
-  if (!waitForProcess) {
+  if (m_processState == ProcessState::Stopping)
+    return;
+  // 切换桌面与服务模式时，应先停止当前实际运行的核心。
+  stop(m_lastProcessMode);
+  if (m_processState == ProcessState::Stopped)
     start();
-  }
+  else
+    m_restartAfterStop = true;
 }
 
 bool CoreProcess::stopServiceForExit()
 {
+  m_restartAfterStop = false;
   m_retryTimer.stop();
 #ifdef Q_OS_WIN
   if (Settings::isPortableMode()) {
@@ -690,6 +697,7 @@ bool CoreProcess::stopServiceForExit()
 
 void CoreProcess::cleanup()
 {
+  m_restartAfterStop = false;
   m_retryTimer.stop();
 
   const auto isDesktop = Settings::value(Settings::Core::ProcessMode).value<ProcessMode>() == ProcessMode::Desktop;
@@ -851,6 +859,15 @@ void CoreProcess::setProcessState(ProcessState state)
   );
   m_processState = state;
   Q_EMIT processStateChanged(state);
+  // 退出回调返回后再启动，避免重入 stop() 持有的互斥锁。
+  if (state == ProcessState::Stopped && m_restartAfterStop) {
+    QTimer::singleShot(0, this, [this] {
+      if (m_restartAfterStop && m_processState == ProcessState::Stopped) {
+        m_restartAfterStop = false;
+        start();
+      }
+    });
+  }
 }
 
 void CoreProcess::onCoreIpcMessageReceived(const QString &command, const QString &args)

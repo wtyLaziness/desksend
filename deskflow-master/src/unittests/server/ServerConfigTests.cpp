@@ -30,6 +30,17 @@ public:
 
 using namespace deskflow::server;
 
+void ServerConfigTests::computerNames()
+{
+  Config config(nullptr);
+  for (const auto name : {"work-pc", "a", "lab_pc.example.", "_host.lab_2"})
+    QVERIFY2(config.isValidComputerName(name), name);
+  for (const auto name : {"", ".", "lab..pc", "-lab", "lab-.pc", "lab.-pc", "lab-", "lab pc"})
+    QVERIFY2(!config.isValidComputerName(name), name);
+  QVERIFY(config.isValidComputerName(std::string(255, 'a')));
+  QVERIFY(!config.isValidComputerName(std::string(256, 'a')));
+}
+
 void ServerConfigTests::equalityCheck()
 {
   Config a(nullptr);

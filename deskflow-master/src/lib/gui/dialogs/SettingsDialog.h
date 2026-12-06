@@ -32,6 +32,7 @@ Q_SIGNALS:
 
 protected:
   void changeEvent(QEvent *e) override;
+  void done(int result) override;
 
 private:
   const std::function<bool()> m_confirmSave;
@@ -42,22 +43,19 @@ private:
   void setLogToFile(bool logToFile);
   void accept() override;
   bool isClientMode() const;
-  void updateTlsControls();
   void updateTlsControlsEnabled();
   void resetAllSettings();
   void updateText();
 
   /// @brief Load all settings.
   void loadFromConfig();
+  void loadSettings(bool defaults);
 
   /// @brief Updates the key length value based on the loaded file.
   void updateKeyLengthOnFile(const QString &path);
 
   /// @brief Enables controls when they should be.
   void updateControls();
-
-  /// @brief updates the setting vaule for key size.
-  void updateRequestedKeySize() const;
 
   /// @brief update if the log level warning is shown
   void logLevelChanged();
@@ -85,7 +83,7 @@ private:
    */
   void setButtonBoxEnabledButtons() const;
 
-  bool m_interfaceSetOnLoad = false;
+  QString m_originalLanguage;
   std::unique_ptr<Ui::SettingsDialog> ui;
   const ServerConfig &m_serverConfig;
   SettingsDialogButtonBox *m_buttonBox = nullptr;

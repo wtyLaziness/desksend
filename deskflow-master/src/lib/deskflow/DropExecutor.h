@@ -42,6 +42,7 @@ public:
   const std::vector<std::string> &activeHosts() const;
   const std::vector<std::string> &deferredHosts() const;
   void reset();
+  void receiverStopped(const std::vector<std::string> &hosts);
 
 private:
   std::vector<std::string> m_activeHosts;
@@ -71,6 +72,18 @@ private:
   void pruneExpired(uint64_t timestampMs, uint64_t ttlMs);
 
   std::deque<Entry> m_entries;
+};
+
+// 新代理从这里恢复接收器，只补发尚未交付的授权。
+class DropAgentReceiverState
+{
+public:
+  bool record(const DropAgentCommand &cmd, bool agentReady, uint64_t timestampMs);
+  std::vector<DropAgentCommand> restore(uint64_t timestampMs);
+
+private:
+  std::vector<std::string> m_hosts;
+  ReceiverAuthCache m_pendingGrants;
 };
 
 class IDropExecutorHost
@@ -304,9 +317,7 @@ private:
 
   bool m_dragActive = false;
   bool m_activeTransfers = false;
-  bool m_receiverDesired = false;
-  std::vector<std::string> m_receiverHosts;
-  std::deque<std::string> m_cachedAuthLines;
+  DropAgentReceiverState m_receiverState;
   std::deque<DropAgentCommand> m_startupQueue;
 
   DragHoverIndicator m_shadowHoverIndicator{true};

@@ -11,10 +11,12 @@
 #include "deskflow/DropExecutor.h"
 
 #include <QPoint>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,7 +45,9 @@ public:
   void setServerClientProxies(const std::vector<BaseClientProxy *> &clients);
   std::vector<std::string> availableTransferTargets() const;
   static std::string encodeTransferTargetsForIpc(const std::vector<std::string> &targets);
-  bool requestDirectFileSend(const std::string &targetPeer, const std::vector<std::string> &files);
+  bool requestDirectFileSend(
+      const std::string &targetPeer, const std::vector<std::string> &files, std::function<void()> onFailure = {}
+  );
   void setServerPeerHosts(const std::vector<std::string> &peerHosts);
   void shutdownSentinels();
 
@@ -187,7 +191,13 @@ private:
     std::string requestId;
     std::vector<std::string> files;
     uint64_t expiresAtMs = 0;
+    std::function<void()> onFailure;
   };
+  bool requestDirectFileSend(const std::string &targetPeer, const std::vector<std::string> &files,
+                             std::function<void()> onFailure, std::chrono::milliseconds timeout);
+  std::optional<PendingDirectSend> takePendingDirectSendLocked(const std::string &id);
+  void failPendingDirectSend(const std::string &id);
+  static void failDirectSends(std::vector<PendingDirectSend> pending);
 
   uint64_t m_nextDirectSendSeq = 0;
   std::vector<PendingDirectSend> m_clientDirectPending;
@@ -205,7 +215,17 @@ private:
   ActiveCrossDrag m_activeDrag;
 
   // Client-side endpoint state
-  ClientDragMessageSender m_clientDragSender;
+  struct ClientDragRoute
+  {
+    explicit ClientDragRoute(ClientDragMessageSender fn) : sender(std::move(fn)) {}
+    void send(uint32_t count, const std::string &message);
+    void disconnect();
+
+  private:
+    std::mutex mutex;
+    ClientDragMessageSender sender;
+  };
+  std::shared_ptr<ClientDragRoute> m_clientDragSender;
   std::string m_clientServerHost;
   std::vector<std::string> m_clientPeerHosts;
   std::vector<DragEdgeSegment> m_clientEdgeSegments;

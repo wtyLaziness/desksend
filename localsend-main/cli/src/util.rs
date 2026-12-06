@@ -92,34 +92,29 @@ pub fn progress_bar(fraction: f64, width: usize) -> String {
 /// `file_name` comes from the sender and is untrusted: it is collapsed to its
 /// final path component and sanitized for the local filesystem, so it can
 /// neither escape the target directory nor carry illegal characters.
-pub fn unique_path(dir: &Path, file_name: &str) -> PathBuf {
-    let _ = std::fs::create_dir_all(dir);
+pub fn unique_path(dir: &Path, file_name: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
     let name = filename::sanitize_path(file_name, filename::Rules::current());
 
     unique_sanitized_path(dir, &name)
 }
 
-fn unique_sanitized_path(dir: &Path, name: &str) -> PathBuf {
-    let candidate = dir.join(name);
-    if std::fs::symlink_metadata(&candidate).is_err() {
-        return candidate;
+fn unique_sanitized_path(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    for number in 0..=u32::MAX {
+        let candidate = if number == 0 { dir.join(name) } else { dir.join(filename::numbered_name(name, number)) };
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(err) => return Err(err),
+        }
     }
-
-    let (stem, extension) = match name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
-        _ => (name, String::new()),
-    };
-    (1..)
-        .map(|i| dir.join(format!("{stem} ({i}){extension}")))
-        .find(|candidate| std::fs::symlink_metadata(candidate).is_err())
-        .unwrap()
+    Err(std::io::Error::other("No unused file name"))
 }
 
 /// Resolves a sender-supplied relative path (e.g. `MyFolder/sub/file.txt`) inside `dir`,
 /// sanitizing each path component individually and stripping any `.` or `..` segments
 /// so folder hierarchy is preserved safely without path traversal.
 pub fn unique_nested_path(dir: &Path, file_name: &str, preserve_line_breaks: bool) -> std::io::Result<PathBuf> {
-    ensure_directory_chain(dir)?;
     let rules = filename::Rules::current();
     let segments: Vec<String> = file_name
         .split(['/', '\\'])
@@ -150,18 +145,15 @@ pub fn unique_nested_path(dir: &Path, file_name: &str, preserve_line_breaks: boo
         .filter(|seg| !seg.is_empty() && seg != "." && seg != "..")
         .collect();
 
-    if segments.is_empty() {
-        return Ok(unique_path(dir, file_name));
-    }
-
+    let Some((last, directories)) = segments.split_last() else {
+        ensure_directory_chain(dir)?;
+        return unique_sanitized_path(dir, &filename::sanitize_path(file_name, rules));
+    };
     let mut parent = dir.to_path_buf();
-    for seg in &segments[..segments.len() - 1] {
-        parent.push(seg);
-        ensure_directory_chain(&parent)?;
-    }
-
-    let last = &segments[segments.len() - 1];
-    Ok(unique_sanitized_path(&parent, last))
+    parent.extend(directories);
+    // 一次准备整条父路径；每一级仍由 ensure_directory_chain 从根向下检查。
+    ensure_directory_chain(&parent)?;
+    unique_sanitized_path(&parent, last)
 }
 
 fn ensure_directory_chain(dir: &Path) -> std::io::Result<()> {
@@ -236,6 +228,24 @@ impl SpeedMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_full_length_file_name_can_be_created_without_overwriting() {
+        let root = std::env::temp_dir().join(format!("localsend-long-name-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        // 83 个三字节字符，外加两个 ASCII 字母及 .txt，恰好 255 字节。
+        let name = format!("{}ab.txt", "界".repeat(83));
+        assert_eq!(name.len(), 255);
+        for number in 0..=11 {
+            let candidate = unique_nested_path(&root, &name, true).unwrap();
+            let item = candidate.file_name().unwrap().to_str().unwrap();
+            assert!(item.len() <= 255);
+            if number > 0 { assert!(item.ends_with(&format!(" ({number}).txt"))); }
+            std::fs::File::create_new(candidate).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 12);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

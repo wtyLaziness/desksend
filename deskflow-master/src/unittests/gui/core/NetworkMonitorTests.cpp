@@ -11,6 +11,16 @@
 #include <QSignalSpy>
 
 using namespace deskflow::gui;
+void NetworkMonitorTests::boundAddressesMatchExactly()
+{
+  const QStringList bound{"192.168.1.2", "fe80::1%eth0"};
+  const QStringList unavailable{"192.168.1.20", "fe80::1%eth1"};
+  QVERIFY(NetworkMonitor::matchingAddresses(unavailable, bound).isEmpty());
+  const QStringList available{"fe80::1%eth0", "192.168.1.20", "192.168.1.2"};
+  const QStringList expected{"fe80::1%eth0", "192.168.1.2"};
+  QCOMPARE(NetworkMonitor::matchingAddresses(available, bound), expected);
+}
+
 void NetworkMonitorTests::testVirtualInterface()
 {
   QVERIFY(NetworkMonitor::isVirtualInterface(QStringLiteral("vboxnet0")));

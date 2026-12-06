@@ -2,6 +2,7 @@
 #include "common/VersionInfo.h"
 #include "common/Constants.h"
 #include "gui/ipc/CoreIpcClient.h"
+#include "gui/ipc/DaemonIpcClient.h"
 #include "gui/ipc/IpcClient.h"
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -74,6 +75,98 @@ private Q_SLOTS:
     peer->write(hello);
     peer->flush();
     QTRY_COMPARE(core.m_processState, deskflow::core::ProcessState::Started);
+  }
+
+  void unavailableDaemonDoesNotLeaveStopPending()
+  {
+    using enum deskflow::core::ProcessState;
+    ServerConfig config;
+    deskflow::gui::CoreProcess core(config);
+    core.m_lastProcessMode = Settings::ProcessMode::Service;
+    core.setProcessState(Stopping);
+    core.m_restartAfterStop = true;
+    core.m_daemonIpcClient->connectionFailed();
+    QCOMPARE(core.processState(), Started);
+    QVERIFY(!core.m_restartAfterStop);
+  }
+
+  void switchingModeRequiresConsentDuringTransfer_data()
+  {
+    QTest::addColumn<bool>("fromServer");
+    QTest::newRow("client-to-server") << false;
+    QTest::newRow("server-to-client") << true;
+  }
+
+  void switchingModeRequiresConsentDuringTransfer()
+  {
+    QFETCH(bool, fromServer);
+    using enum deskflow::core::ProcessState;
+    const auto original = fromServer ? Settings::CoreMode::Server : Settings::CoreMode::Client;
+    const auto next = fromServer ? Settings::CoreMode::Client : Settings::CoreMode::Server;
+    ServerConfig config;
+    deskflow::gui::CoreProcess core(config);
+    core.setMode(original);
+    core.setProcessState(Started);
+    core.onCoreIpcMessageReceived("activeTransfers", "1");
+    QVERIFY(!core.switchMode(next, [] { return false; }));
+    QCOMPARE(core.mode(), original);
+    QCOMPARE(core.processState(), Started);
+    QVERIFY(core.hasActiveFileTransfers());
+    QVERIFY(core.switchMode(next, [] { return true; }));
+    QCOMPARE(core.mode(), next);
+    QCOMPARE(core.processState(), Stopped);
+  }
+
+  void restartWaitsUntilDesktopChildFinishes()
+  {
+    using enum deskflow::core::ProcessState;
+    ServerConfig config;
+    deskflow::gui::CoreProcess core(config);
+    core.setMode(Settings::CoreMode::Client);
+    auto *old = new QProcess(&core);
+    old->start(QCoreApplication::applicationFilePath(), {QStringLiteral("--desksend-test-sleep-child")});
+    QVERIFY(old->waitForStarted(5000));
+    core.m_process = old;
+    connect(old, &QProcess::finished, &core, &deskflow::gui::CoreProcess::onProcessFinished);
+    core.setProcessState(Started);
+    // 新核心使用不存在的程序，避免测试启动真实的键鼠或网络服务。
+    core.m_appPath = m_tempDir.filePath("missing-test-core");
+    QSignalSpy errors(&core, &deskflow::gui::CoreProcess::error);
+    core.restart();
+    QCOMPARE(core.m_process, old);
+    QCOMPARE(core.processState(), Stopping);
+    core.start();
+    QCOMPARE(core.m_process, old);
+    QTRY_COMPARE(errors.count(), 1);
+    QCOMPARE(core.processState(), Stopped);
+  }
+
+  void startWhileStoppingDoesNotReplaceChild()
+  {
+    using enum deskflow::core::ProcessState;
+    ServerConfig config;
+    deskflow::gui::CoreProcess core(config);
+    core.setMode(Settings::CoreMode::Client);
+    auto *child = new QProcess(&core);
+    core.m_process = child;
+    core.setProcessState(Stopping);
+    core.start();
+    QCOMPARE(core.m_process, child);
+    QCOMPARE(core.processState(), Stopping);
+  }
+
+  void stopCancelsRetryWhenChildHasExited()
+  {
+    using enum deskflow::core::ProcessState;
+    ServerConfig config;
+    deskflow::gui::CoreProcess core(config);
+    core.m_process = new QProcess(&core);
+    core.setProcessState(Started);
+    core.onProcessFinished(1, QProcess::CrashExit);
+    QCOMPARE(core.processState(), RetryPending);
+    core.stop();
+    QCOMPARE(core.processState(), Stopped);
+    QVERIFY(!core.m_retryTimer.isActive());
   }
 
   void cleanupStopsProcessEvenWhenAlreadyStopping()

@@ -5,7 +5,7 @@
 
 use super::sending::{self, Payload, SendState};
 use super::receive::SenderTarget;
-use super::target::TargetSelector;
+use super::target::{ScopedIp, TargetSelector};
 use super::{AppEvent, Network, discovery, spawn_staged_discovery, start_network, stop_network};
 use crate::sanitize;
 use crate::storage::Repository;
@@ -170,7 +170,9 @@ fn start_send(
     let mut device = discovery
         .device_by_fingerprint(&fingerprint)
         .ok_or_else(|| format!("Destination {target} was not discovered"))?;
-    if let Some(direct_http) = target.direct_channel() {
+    if matches!(target, TargetSelector::Address(..)) {
+        let direct_http = target.matching_channel(&device)
+            .ok_or_else(|| format!("Destination {target} has no matching HTTPS address"))?;
         let direct_ch = localsend::discovery::DeviceChannel::Http(direct_http);
         device.device.channel = direct_ch.clone();
         device.channels.retain(|ch, _| *ch == direct_ch);
@@ -353,29 +355,22 @@ fn is_ip_allowed(ip_str: &str, allow_spec: Option<&str>, paired_contains: bool) 
     if spec == "*" {
         return true;
     }
-    let bare = ip_str.split('%').next().unwrap_or(ip_str).trim();
-    let Ok(ip) = bare.parse::<IpAddr>() else {
+    let Ok(Some(peer)) = ScopedIp::parse(ip_str.trim()) else {
         return false;
     };
-    let canonical = match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    };
+    let canonical = peer.ip.to_canonical();
     spec.split(',').map(str::trim).any(|item| {
         if item == "*" {
             return true;
         }
-        if let Ok(allowed_ip) = item.parse::<IpAddr>() {
-            let allowed_canonical = match allowed_ip {
-                IpAddr::V6(v6) => v6
-                    .to_ipv4_mapped()
-                    .map(IpAddr::V4)
-                    .unwrap_or(IpAddr::V6(v6)),
-                IpAddr::V4(v4) => IpAddr::V4(v4),
-            };
-            if canonical == allowed_canonical {
+        if let Ok(Some(allowed)) = ScopedIp::parse(item) {
+            if allowed.matches(peer) {
                 return true;
             }
+            if allowed.scope.is_some() {
+                return false;
+            }
+            let allowed_canonical = allowed.ip.to_canonical();
             if canonical.is_loopback() && allowed_canonical.is_loopback() {
                 return true;
             }
@@ -519,9 +514,8 @@ pub(super) async fn run_receive(
                             }
                         }
                     }
-                    None => {
-                        auth_rx = None;
-                    }
+                    // 授权管道的写端属于父进程，关闭后应释放监听端口。
+                    None => break Ok(()),
                 }
             }
             _ = tick.tick() => {
@@ -725,6 +719,13 @@ mod tests {
     use localsend::http::server::PeerIp;
     use localsend::model::discovery::ProtocolType;
 
+    #[test]
+    fn receive_allowlist_matches_only_the_requested_ipv6_scope() {
+        assert!(super::is_ip_allowed("fe80::1%3", Some("fe80::1%3"), false));
+        assert!(!super::is_ip_allowed("fe80::1%2", Some("fe80::1%3"), false));
+        assert!(super::is_ip_allowed("fe80::1%3", Some("fe80::1"), false));
+        assert!(super::is_ip_allowed("::ffff:192.0.2.1", Some("192.0.2.1"), false));
+    }
     #[test]
     fn parse_auth_command_handles_valid_and_invalid_lines() {
         assert_eq!(

@@ -20,6 +20,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QThread>
+#include <QTimer>
 #include <QDirIterator>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -304,30 +305,73 @@ void FileDropBridge::setServerDirectSend(ServerDirectSend dispatch)
   m_serverDirectSend = std::move(dispatch);
 }
 
-bool FileDropBridge::requestDirectFileSend(const std::string &targetPeer, const std::vector<std::string> &files)
+std::optional<FileDropBridge::PendingDirectSend> FileDropBridge::takePendingDirectSendLocked(const std::string &id)
+{
+  const auto it = std::find_if(m_clientDirectPending.begin(), m_clientDirectPending.end(),
+                               [&](const auto &entry) { return entry.requestId == id; });
+  if (it == m_clientDirectPending.end()) {
+    return std::nullopt;
+  }
+  auto pending = std::move(*it);
+  m_clientDirectPending.erase(it);
+  return pending;
+}
+
+void FileDropBridge::failPendingDirectSend(const std::string &id)
+{
+  std::optional<PendingDirectSend> pending;
+  {
+    std::scoped_lock lock(m_mutex);
+    pending = takePendingDirectSendLocked(id);
+  }
+  if (pending && pending->onFailure) {
+    pending->onFailure();
+  }
+}
+
+void FileDropBridge::failDirectSends(std::vector<PendingDirectSend> pending)
+{
+  for (auto &entry : pending) {
+    if (entry.onFailure) {
+      entry.onFailure();
+    }
+  }
+}
+
+bool FileDropBridge::requestDirectFileSend(
+    const std::string &targetPeer, const std::vector<std::string> &files, std::function<void()> onFailure
+)
+{
+  return requestDirectFileSend(targetPeer, files, std::move(onFailure), std::chrono::seconds(30));
+}
+
+bool FileDropBridge::requestDirectFileSend(
+    const std::string &targetPeer, const std::vector<std::string> &files, std::function<void()> onFailure,
+    std::chrono::milliseconds timeout
+)
 {
   if (files.empty() || files.size() > UINT16_MAX || !hasTransferableFiles(files)) {
     return false;
   }
 
-  ClientDragMessageSender sender;
+  std::shared_ptr<ClientDragRoute> sender;
   std::string request;
+  std::string requestId;
   BaseClientProxy *target = nullptr;
   {
     std::scoped_lock lock(m_mutex);
     if (m_clientDragSender && !m_clientServerHost.empty()) {
       const auto now = nowMs();
-      std::erase_if(m_clientDirectPending, [now](const auto &entry) { return entry.expiresAtMs <= now; });
       if (m_clientDirectPending.size() >= 64) {
         return false;
       }
-      const auto requestId = "d" + std::to_string(++m_nextDirectSendSeq);
+      requestId = "d" + std::to_string(++m_nextDirectSendSeq);
       request = serializeDirectSendRequestMessage(requestId, targetPeer.empty() ? kServerPeerTargetMarker : targetPeer);
       if (request.empty()) {
         return false;
       }
       sender = m_clientDragSender;
-      m_clientDirectPending.push_back({requestId, files, now + 30000});
+      m_clientDirectPending.push_back({requestId, files, now + static_cast<uint64_t>(timeout.count()), std::move(onFailure)});
     } else if (m_serverDirectSend) {
       return m_serverDirectSend(targetPeer, files);
     } else if (!m_testExecutor) {
@@ -347,7 +391,12 @@ bool FileDropBridge::requestDirectFileSend(const std::string &targetPeer, const 
   }
   const auto fileCount = static_cast<uint16_t>(files.size());
   if (sender) {
-    sender(fileCount, request);
+    if (auto *app = QCoreApplication::instance()) {
+      QTimer::singleShot(timeout, Qt::PreciseTimer, app, [requestId] {
+        FileDropBridge::instance().failPendingDirectSend(requestId);
+      });
+    }
+    sender->send(fileCount, request);
     return true;
   }
 
@@ -695,7 +744,7 @@ bool FileDropBridge::hasActiveTransfers() const
 
 void FileDropBridge::onPendingDragCaptured(std::vector<std::string> files, int sideIndex, int32_t x, int32_t y)
 {
-  ClientDragMessageSender clientSender;
+  std::shared_ptr<ClientDragRoute> clientSender;
   bool inClientMode = false;
   {
     std::scoped_lock lock(m_mutex);
@@ -716,7 +765,7 @@ void FileDropBridge::onPendingDragCaptured(std::vector<std::string> files, int s
     const int clampedSide = std::clamp(sideIndex, 0, 3);
     const std::string msg = serializeClientPreCaptureMessage(static_cast<DragEdgeSide>(clampedSide), x, y);
     LOG_INFO("FileDropBridge: client captured %zu dragged file(s) near edge side=%d", files.size(), clampedSide);
-    clientSender(static_cast<uint32_t>(files.size()), msg);
+    clientSender->send(static_cast<uint32_t>(files.size()), msg);
     return;
   }
 
@@ -779,7 +828,7 @@ void FileDropBridge::onDragCancellationCompleted(bool stillPressed)
 
 void FileDropBridge::onPendingDragCleared()
 {
-  ClientDragMessageSender senderToNotify;
+  std::shared_ptr<ClientDragRoute> senderToNotify;
   bool inClientMode = false;
   {
     std::scoped_lock lock(m_mutex);
@@ -799,7 +848,7 @@ void FileDropBridge::onPendingDragCleared()
   }
   if (inClientMode) {
     if (senderToNotify) {
-      senderToNotify(0, std::string(kMsgDragClientPreCaptureClear));
+      senderToNotify->send(0, std::string(kMsgDragClientPreCaptureClear));
     }
     if (auto exec = executor()) {
       DropAgentCommand cmd;
@@ -1465,10 +1514,11 @@ void FileDropBridge::startReceiver(const std::string &serverHost)
 void FileDropBridge::startClientReceiver(const std::string &serverHost)
 {
   std::vector<std::string> targets;
+  std::vector<PendingDirectSend> failed;
   {
     std::scoped_lock lock(m_mutex);
     if (m_clientServerHost != serverHost) {
-      m_clientDirectPending.clear();
+      failed.swap(m_clientDirectPending);
       m_clientTransferTargets.clear();
       m_clientPeerHosts.clear();
       m_clientEdgeSegments.clear();
@@ -1479,15 +1529,17 @@ void FileDropBridge::startClientReceiver(const std::string &serverHost)
     }
     targets = m_clientTransferTargets;
   }
+  failDirectSends(std::move(failed));
   notifyTransferTargetsChanged(targets);
   refreshClientReceiverHosts();
 }
 
 void FileDropBridge::stopReceiver()
 {
+  std::vector<PendingDirectSend> failed;
   {
     std::scoped_lock lock(m_mutex);
-    m_clientDirectPending.clear();
+    failed.swap(m_clientDirectPending);
     m_clientTransferTargets.clear();
     m_serverClients.clear();
     m_clientLeftButtonDown = false;
@@ -1496,6 +1548,7 @@ void FileDropBridge::stopReceiver()
     m_clientEdgeSegments.clear();
     m_serverPeerHosts.clear();
   }
+  failDirectSends(std::move(failed));
   notifyTransferTargetsChanged({});
   if (auto exec = executor()) {
     DropAgentCommand cmd;
@@ -1504,17 +1557,38 @@ void FileDropBridge::stopReceiver()
   }
 }
 
+void FileDropBridge::ClientDragRoute::send(uint32_t count, const std::string &message)
+{
+  std::scoped_lock lock(mutex);
+  if (sender) {
+    sender(count, message);
+  }
+}
+
+void FileDropBridge::ClientDragRoute::disconnect()
+{
+  std::scoped_lock lock(mutex);
+  sender = {};
+}
+
 void FileDropBridge::setClientDragMessageSender(ClientDragMessageSender sender)
 {
   std::optional<std::vector<std::string>> targets;
+  std::vector<PendingDirectSend> failed;
+  auto route = sender ? std::make_shared<ClientDragRoute>(std::move(sender)) : nullptr;
   {
     std::scoped_lock lock(m_mutex);
-    m_clientDirectPending.clear();
-    m_clientDragSender.swap(sender);
+    failed.swap(m_clientDirectPending);
+    m_clientDragSender.swap(route);
     if (m_clientDragSender && !m_clientServerHost.empty()) {
       targets = m_clientTransferTargets;
     }
   }
+  // 等待上一次写入结束后才能释放旧连接；这里不持有桥接器的锁。
+  if (route) {
+    route->disconnect();
+  }
+  failDirectSends(std::move(failed));
   if (targets) {
     notifyTransferTargetsChanged(*targets);
   }
@@ -1522,7 +1596,7 @@ void FileDropBridge::setClientDragMessageSender(ClientDragMessageSender sender)
 
 void FileDropBridge::onClientMouseLeftDown()
 {
-  ClientDragMessageSender senderToNotify;
+  std::shared_ptr<ClientDragRoute> senderToNotify;
   {
     std::scoped_lock lock(m_mutex);
     m_clientLeftButtonDown = true;
@@ -1537,7 +1611,7 @@ void FileDropBridge::onClientMouseLeftDown()
     }
   }
   if (senderToNotify) {
-    senderToNotify(0, std::string(kMsgDragClientPreCaptureClear));
+    senderToNotify->send(0, std::string(kMsgDragClientPreCaptureClear));
   }
   if (auto exec = executor()) {
     DropAgentCommand cmd;
@@ -1548,7 +1622,7 @@ void FileDropBridge::onClientMouseLeftDown()
 
 void FileDropBridge::onClientMouseLeftUp()
 {
-  ClientDragMessageSender senderToNotify;
+  std::shared_ptr<ClientDragRoute> senderToNotify;
   bool shouldReleaseSentinels = false;
   {
     std::scoped_lock lock(m_mutex);
@@ -1567,7 +1641,7 @@ void FileDropBridge::onClientMouseLeftUp()
     }
   }
   if (senderToNotify) {
-    senderToNotify(0, std::string(kMsgDragClientPreCaptureClear));
+    senderToNotify->send(0, std::string(kMsgDragClientPreCaptureClear));
   }
   if (shouldReleaseSentinels) {
     if (auto exec = executor()) {
@@ -1749,32 +1823,28 @@ void FileDropBridge::onClientReceiveDragInfo(uint16_t fileCount, const std::stri
   std::string directTargetIp;
   if (parseDirectSendGrantMessage(info, directRequestId, directToken, directTargetIp)) {
     DropAgentCommand cmd;
+    std::optional<PendingDirectSend> pending;
     {
       std::scoped_lock lock(m_mutex);
-      const auto pending = std::find_if(m_clientDirectPending.begin(), m_clientDirectPending.end(), [&](const auto &entry) {
-        return entry.requestId == directRequestId;
-      });
-      if (pending == m_clientDirectPending.end()) {
+      pending = takePendingDirectSendLocked(directRequestId);
+      if (!pending) {
         return;
       }
-      if (pending->expiresAtMs <= nowMs()) {
-        m_clientDirectPending.erase(pending);
-        return;
-      }
-      cmd.items = std::move(pending->files);
-      m_clientDirectPending.erase(pending);
       cmd.text = directTargetIp == kServerPeerTargetMarker ? m_clientServerHost : directTargetIp;
     }
-    if (auto exec = executor(); exec && !cmd.text.empty() && hasTransferableFiles(cmd.items)) {
+    if (auto exec = executor(); exec && pending->expiresAtMs > nowMs() && !cmd.text.empty() &&
+        hasTransferableFiles(pending->files)) {
       cmd.type = DropAgentCommandType::SendFiles;
+      cmd.items = std::move(pending->files);
       cmd.authToken = std::move(directToken);
       exec->execute(cmd);
+    } else if (pending->onFailure) {
+      pending->onFailure();
     }
     return;
   }
   if (parseDirectSendCancelMessage(info, directRequestId)) {
-    std::scoped_lock lock(m_mutex);
-    std::erase_if(m_clientDirectPending, [&](const auto &entry) { return entry.requestId == directRequestId; });
+    failPendingDirectSend(directRequestId);
     return;
   }
 

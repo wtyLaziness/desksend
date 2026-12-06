@@ -2,6 +2,51 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
+/// 将本机 IPv6 接口名转换为拨号和接收端共用的数字作用域。
+#[cfg(unix)]
+pub fn ipv6_interface_index(name: &str) -> std::io::Result<Option<u32>> {
+    let name = std::ffi::CString::new(name)?;
+    // 指针指向本次调用期间有效、以 NUL 结尾的接口名；返回 0 表示未找到。
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    Ok((index != 0).then_some(index))
+}
+
+#[cfg(windows)]
+pub fn ipv6_interface_index(name: &str) -> std::io::Result<Option<u32>> {
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn ConvertInterfaceAliasToLuid(alias: *const u16, luid: *mut u64) -> u32;
+        fn ConvertInterfaceLuidToIndex(luid: *const u64, index: *mut u32) -> u32;
+    }
+    if name.is_empty() || name.contains('\0') {
+        return Ok(None);
+    }
+    let alias: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let mut luid = 0_u64;
+    let mut index = 0_u32;
+    // NET_LUID 的 Value 是一个 ULONG64，别名以 UTF-16 NUL 结尾。
+    let status = unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) };
+    if status != 0 {
+        return Ok(None);
+    }
+    let status = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    Ok((index != 0).then_some(index))
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn windows_interface_alias_uses_the_ipv6_index() {
+    for interface in if_addrs::get_if_addrs().unwrap().into_iter().filter(|item| item.ip().is_ipv6()) {
+        if let Some(index) = interface.index {
+            assert_eq!(ipv6_interface_index(&interface.name).unwrap(), Some(index));
+        }
+    }
+    assert_eq!(ipv6_interface_index("DeskSend nonexistent test interface").unwrap(), None);
+}
+
 /// Restricts the network interfaces that are used.
 ///
 /// Filters are matched against every address of an interface. A `*` matches one

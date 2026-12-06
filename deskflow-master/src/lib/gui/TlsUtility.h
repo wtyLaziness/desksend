@@ -11,7 +11,10 @@
 
 namespace deskflow::gui::TlsUtility {
 
-bool generateCertificate();
+bool generateCertificate(
+    const QString &certPath = Settings::value(Settings::Security::Certificate).toString(),
+    int requestedKeyLength = Settings::value(Settings::Security::KeySize).toInt()
+);
 
 /**
  * @brief Checks the settings values Settings::Security::TlsEnabled

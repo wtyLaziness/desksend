@@ -35,6 +35,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -90,6 +91,31 @@ int sendInactivityTimeoutMs()
     }
   }
   return 120000;
+}
+
+std::string numberedDestinationName(std::string_view name, unsigned int counter)
+{
+  constexpr size_t maxBytes = 255;
+  const auto suffix = " (" + std::to_string(counter) + ")";
+  const auto budget = maxBytes - suffix.size();
+  const auto isContinuation = [](char byte) { return (static_cast<unsigned char>(byte) & 0xc0) == 0x80; };
+  size_t firstCharacter = 1;
+  while (firstCharacter < name.size() && isContinuation(name[firstCharacter])) {
+    ++firstCharacter;
+  }
+  const auto dot = name.rfind('.');
+  std::string_view stem = name;
+  std::string_view extension;
+  if (dot != std::string_view::npos && dot > 0 && name.size() - dot + firstCharacter <= budget) {
+    stem = name.substr(0, dot);
+    extension = name.substr(dot);
+  }
+  // 与接收 CLI 一致，扩展名容不下时按完整 UTF-8 字符保留原名前缀。
+  auto end = std::min(stem.size(), budget - extension.size());
+  while (end > 0 && end < stem.size() && isContinuation(stem[end])) {
+    --end;
+  }
+  return std::string(stem.substr(0, end)).append(suffix).append(extension);
 }
 
 QString resolveLocalSendConfigDir(const char *envOverride, const QString &roleSubdir)
@@ -428,6 +454,11 @@ QString resolveHostAllowSpec(const QString &hostSpec)
           QString ipStr = QString::fromLatin1(ipBuf);
           if (ipStr.startsWith(QStringLiteral("::ffff:"), Qt::CaseInsensitive)) {
             ipStr = ipStr.mid(7);
+          } else if (sin6->sin6_scope_id != 0) {
+            ipStr += QLatin1Char('%') + QString::number(sin6->sin6_scope_id);
+          } else if (hostSpec.contains(QLatin1Char('%'))) {
+            // 已指定接口时，保留原始地址，不能增加不带接口的匹配项。
+            continue;
           }
           if (!parts.contains(ipStr)) {
             parts << ipStr;
@@ -640,6 +671,14 @@ const std::vector<std::string> &ReceiverRestartPolicy::deferredHosts() const
   return m_deferredHosts;
 }
 
+void ReceiverRestartPolicy::receiverStopped(const std::vector<std::string> &hosts)
+{
+  if (m_hasActive && hostsEqualUnordered(m_activeHosts, hosts)) {
+    m_activeHosts.clear();
+    m_hasActive = false;
+  }
+}
+
 void ReceiverRestartPolicy::reset()
 {
   m_activeHosts.clear();
@@ -691,6 +730,53 @@ void ReceiverAuthCache::discardGrant(const std::string &tokenTag)
 void ReceiverAuthCache::clear()
 {
   m_entries.clear();
+}
+
+bool DropAgentReceiverState::record(const DropAgentCommand &cmd, bool agentReady, uint64_t timestampMs)
+{
+  switch (cmd.type) {
+  case DropAgentCommandType::StartReceiver: {
+    auto hosts = ReceiverRestartPolicy::normalizeHosts(cmd.items);
+    if (!hostsEqualUnordered(hosts, m_hosts)) {
+      m_pendingGrants.clear();
+    }
+    m_hosts = std::move(hosts);
+    return true;
+  }
+  case DropAgentCommandType::StopReceiver:
+    m_hosts.clear();
+    m_pendingGrants.clear();
+    return true;
+  case DropAgentCommandType::ReceiverAuthCommand:
+    if (!agentReady && !m_hosts.empty()) {
+      m_pendingGrants.record(cmd.text, timestampMs);
+    }
+    return true;
+  case DropAgentCommandType::CancelDropToken:
+    if (!cmd.text.empty()) {
+      m_pendingGrants.discardGrant(cmd.text);
+    }
+    return false;
+  default:
+    return false;
+  }
+}
+
+std::vector<DropAgentCommand> DropAgentReceiverState::restore(uint64_t timestampMs)
+{
+  std::vector<DropAgentCommand> commands;
+  if (!m_hosts.empty()) {
+    DropAgentCommand start{DropAgentCommandType::StartReceiver};
+    start.items = m_hosts;
+    commands.push_back(std::move(start));
+    for (auto &grant : m_pendingGrants.unexpiredGrants(timestampMs)) {
+      DropAgentCommand auth{DropAgentCommandType::ReceiverAuthCommand};
+      auth.text = std::move(grant);
+      commands.push_back(std::move(auth));
+    }
+  }
+  m_pendingGrants.clear();
+  return commands;
 }
 
 // --- InProcessDropExecutor::SentinelBridge ---
@@ -1599,18 +1685,11 @@ std::string InProcessDropExecutor::uniqueDestinationPath(const std::string &dstD
   }
 
   QString dstPath = pathForName(fileName);
-  const qsizetype lastDot = fileName.lastIndexOf(QLatin1Char('.'));
-  const bool hasExtension = lastDot > 0 && (lastDot + 1) < fileName.size();
-  const QString baseName = hasExtension ? fileName.left(lastDot) : fileName;
-  const QString suffix = hasExtension ? fileName.mid(lastDot + 1) : QString();
-  int counter = 1;
+  const auto utf8Name = fileName.toStdString();
+  unsigned int counter = 1;
   QFileInfo dstInfo(dstPath);
   while (dstInfo.exists() || dstInfo.isSymLink() || dstInfo.isJunction()) {
-    if (suffix.isEmpty()) {
-      dstPath = pathForName(QStringLiteral("%1 (%2)").arg(baseName).arg(counter));
-    } else {
-      dstPath = pathForName(QStringLiteral("%1 (%2).%3").arg(baseName).arg(counter).arg(suffix));
-    }
+    dstPath = pathForName(QString::fromStdString(numberedDestinationName(utf8Name, counter)));
     dstInfo.setFile(dstPath);
     ++counter;
   }
@@ -1962,7 +2041,7 @@ void InProcessDropExecutor::startReceiverInternal(const std::vector<std::string>
     }
   });
 
-  QObject::connect(proc, &QProcess::errorOccurred, proc, [this, alive = m_alive, proc, generation](QProcess::ProcessError error) {
+  QObject::connect(proc, &QProcess::errorOccurred, proc, [this, alive = m_alive, proc, generation, normalized](QProcess::ProcessError error) {
     std::scoped_lock lifetimeLock(alive->mutex);
     if (!alive->load()) {
       return;
@@ -1977,6 +2056,7 @@ void InProcessDropExecutor::startReceiverInternal(const std::vector<std::string>
         shouldWarn = (generation == m_receiverGeneration);
         if (shouldWarn) {
           m_receiverDesired = false;
+          m_restartPolicy.receiverStopped(normalized);
         }
       }
       proc->deleteLater();
@@ -2021,6 +2101,7 @@ void InProcessDropExecutor::startReceiverInternal(const std::vector<std::string>
                 attempt = m_receiverRestartAttempt;
               } else {
                 m_receiverDesired = false;
+                m_restartPolicy.receiverStopped(normalized);
                 cappedRestart = true;
               }
             }
@@ -3025,36 +3106,6 @@ void OutOfProcessDropExecutor::execute(const DropAgentCommand &cmd)
     overlayFor(cmd.flag).finish(cmd.success, QString::fromStdString(cmd.text));
     sendOrQueueCommand(cmd);
     return;
-  case DropAgentCommandType::StartReceiver:
-    {
-      std::scoped_lock lock(m_mutex);
-      m_receiverDesired = !cmd.items.empty();
-      m_receiverHosts = ReceiverRestartPolicy::normalizeHosts(cmd.items);
-      if (!m_receiverDesired) {
-        m_cachedAuthLines.clear();
-      }
-    }
-    sendOrQueueCommand(cmd);
-    return;
-  case DropAgentCommandType::StopReceiver:
-    {
-      std::scoped_lock lock(m_mutex);
-      m_receiverDesired = false;
-      m_receiverHosts.clear();
-      m_cachedAuthLines.clear();
-    }
-    sendOrQueueCommand(cmd);
-    return;
-  case DropAgentCommandType::ReceiverAuthCommand:
-    {
-      std::scoped_lock lock(m_mutex);
-      if (m_cachedAuthLines.size() >= 64) {
-        m_cachedAuthLines.pop_front();
-      }
-      m_cachedAuthLines.push_back(cmd.text);
-    }
-    sendOrQueueCommand(cmd);
-    return;
   case DropAgentCommandType::SetDragActive:
     {
       std::scoped_lock lock(m_mutex);
@@ -3152,29 +3203,31 @@ void OutOfProcessDropExecutor::sendOrQueueCommand(const DropAgentCommand &cmd)
 {
   ensureAgentRunning();
 
-  bool canWriteNow = false;
-  {
-    std::scoped_lock lock(m_mutex);
-    if (m_shuttingDown) {
-      return;
-    }
-    if (m_agentReady) {
-      canWriteNow = true;
-    } else {
-      // Transient per-frame moves/hover updates don't need queuing while agent is booting or desktop locked.
-      const bool transient = cmd.type == DropAgentCommandType::PrimaryMouseMove ||
-                             cmd.type == DropAgentCommandType::UpdateHoverCursor;
-      if (!transient) {
-        if (m_startupQueue.size() >= 128) {
-          m_startupQueue.pop_front();
-        }
-        m_startupQueue.push_back(cmd);
-      }
-    }
+  std::scoped_lock lock(m_mutex);
+  if (m_shuttingDown) {
+    return;
   }
-  if (canWriteNow) {
+  // 接收状态在同一把锁内更新和投递，Ready 回放不会穿插在两者之间。
+  const auto receiverStateCommand = m_receiverState.record(cmd, m_agentReady, nowMs());
+  if (m_agentReady) {
     std::scoped_lock wlock(m_writeMutex);
     writeCommandLocked(cmd);
+    return;
+  }
+  if (receiverStateCommand) {
+    if (cmd.type == DropAgentCommandType::StopReceiver) {
+      std::erase_if(m_startupQueue, [](const auto &entry) {
+        return entry.type == DropAgentCommandType::DropTarget || entry.type == DropAgentCommandType::CancelDropToken;
+      });
+    }
+    return;
+  }
+  if (cmd.type != DropAgentCommandType::PrimaryMouseMove && cmd.type != DropAgentCommandType::UpdateHoverCursor &&
+      cmd.type != DropAgentCommandType::UpdatePrimaryShape) {
+    if (m_startupQueue.size() >= 128) {
+      m_startupQueue.pop_front();
+    }
+    m_startupQueue.push_back(cmd);
   }
 }
 
@@ -3514,32 +3567,19 @@ void OutOfProcessDropExecutor::replayCachedStateLocked()
     shapeCmd.ah = m_shapeH;
     writeCommandLocked(shapeCmd);
   }
+  for (const auto &cmd : m_receiverState.restore(nowMs())) {
+    writeCommandLocked(cmd);
+  }
   if (m_dragActive) {
     DropAgentCommand activeCmd;
     activeCmd.type = DropAgentCommandType::SetDragActive;
     activeCmd.dragActive = true;
     writeCommandLocked(activeCmd);
   }
-  if (m_receiverDesired && !m_receiverHosts.empty()) {
-    DropAgentCommand rxCmd;
-    rxCmd.type = DropAgentCommandType::StartReceiver;
-    rxCmd.items = m_receiverHosts;
-    writeCommandLocked(rxCmd);
-    for (const auto &authLine : m_cachedAuthLines) {
-      DropAgentCommand authCmd;
-      authCmd.type = DropAgentCommandType::ReceiverAuthCommand;
-      authCmd.text = authLine;
-      writeCommandLocked(authCmd);
-    }
-  }
   while (!m_startupQueue.empty()) {
     const auto cmd = std::move(m_startupQueue.front());
     m_startupQueue.pop_front();
-    // Skip duplicate shape/startReceiver/auth commands if already replayed cleanly.
-    if (cmd.type != DropAgentCommandType::UpdatePrimaryShape && cmd.type != DropAgentCommandType::StartReceiver &&
-        cmd.type != DropAgentCommandType::ReceiverAuthCommand) {
-      writeCommandLocked(cmd);
-    }
+    writeCommandLocked(cmd);
   }
 }
 

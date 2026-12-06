@@ -14,6 +14,10 @@ import zipfile
 
 repo = Path(__file__).resolve().parents[1]
 version = (repo / 'deskflow-master/cmake/DeskSendVersion.cmake').read_text(encoding='utf-8').split('"')[1]
+windows_runtime = (
+    'DeskSend.exe', 'deskflow-core.exe', 'Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Widgets.dll',
+    'Qt6Network.dll', 'Qt6Svg.dll', 'libcrypto-3-x64.dll', 'libssl-3-x64.dll', 'plugins/platforms/qwindows.dll',
+)
 
 
 def hash_file(path):
@@ -141,7 +145,8 @@ args.out.mkdir(parents=True, exist_ok=True)
 root = args.out / f'DeskSend-{version}-windows-x64'
 if root.exists():
     raise SystemExit(f'输出目录已经存在，请使用新的输出路径：{root}')
-root.mkdir()
+if not args.localsend_exe.is_file() or args.localsend_exe.stat().st_size == 0:
+    parser.error('缺少可用的 localsend-cli.exe')
 with zipfile.ZipFile(args.deskflow_zip) as archive:
     entries = {}
     roots = set()
@@ -163,6 +168,15 @@ with zipfile.ZipFile(args.deskflow_zip) as archive:
                 raise ValueError(f'Conflicting ZIP path casing: {info.filename}')
     if len(roots) != 1:
         raise ValueError('Windows ZIP must have exactly one root directory')
+    prefix = next(iter(roots)) + '/'
+    for name in windows_runtime:
+        try:
+            member = archive.getinfo(prefix + name)
+        except KeyError:
+            parser.error(f'Windows 便携包缺少 {name}')
+        if member.is_dir() or not member.file_size:
+            parser.error(f'Windows 便携包组件为空：{name}')
+    root.mkdir()
     for key, (info, parts) in entries.items():
         if any(not entries[key[:i]][0].is_dir() for i in range(1, len(key)) if key[:i] in entries):
             raise ValueError(f'ZIP path descends through a file: {info.filename}')

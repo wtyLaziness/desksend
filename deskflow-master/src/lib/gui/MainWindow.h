@@ -220,7 +220,6 @@ private:
 
   // Network monitoring
   NetworkMonitor *m_networkMonitor = nullptr;
-  QString m_currentIpAddress;
 
   // Server IP strategy optimization
   QStringList m_serverStartIPs;

@@ -8,9 +8,9 @@
 
 #pragma once
 
-#include "ComputerSetupModel.h"
 #include "common/NetworkProtocol.h"
-#include "config/ServerConfig.h"
+#include "gui/ComputerSetupModel.h"
+#include "gui/config/ServerConfig.h"
 
 #include <QDialog>
 #include <functional>
@@ -88,14 +88,12 @@ protected:
 private:
   const std::function<bool()> m_confirmSave;
   void save();
-  void cancel();
   void loadFromConfig();
   void resetFromSettings();
   void refreshControls();
   void initConnections() const;
   void updateControls() const;
   void restoreFromDefaults();
-  void setServerConfig();
   bool isGeneralConfigModified() const;
   bool isGeneralConfigDefault() const;
   void setButtonBoxEnabledButtons() const;
@@ -114,11 +112,9 @@ private:
   bool m_relativeMouseMoves;
   bool m_enableSwitchDelay;
   bool m_enableSwitchDoubleTap;
-  bool m_originalServerConfigIsExternal;
   bool m_win32keepForeground;
   bool m_disableLockToComputer;
   bool m_defaultLockToComputerState;
-  QString m_originalServerConfigUsesExternalFile;
   ServerConfig m_serverConfig;
   ComputerSetupModel m_computerSetupModel;
   SettingsDialogButtonBox *m_buttonBox = nullptr;

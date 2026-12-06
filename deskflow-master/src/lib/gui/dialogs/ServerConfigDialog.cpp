@@ -30,8 +30,6 @@ ServerConfigDialog::ServerConfigDialog(QWidget *parent, ServerConfig &config, co
       m_columns{Settings::value(Settings::Server::GridWidth).toInt()},
       m_rows{Settings::value(Settings::Server::GridHeight).toInt()},
       m_originalServerConfig(config),
-      m_originalServerConfigIsExternal(config.useExternalConfig()),
-      m_originalServerConfigUsesExternalFile(config.configFile()),
       m_serverConfig(config),
       m_computerSetupModel(m_serverConfig.computers(), m_columns, m_rows),
       m_buttonBox{new SettingsDialogButtonBox(this)}
@@ -111,13 +109,6 @@ void ServerConfigDialog::save()
   m_serverConfig.commit();
   Settings::removeUnknownComputers(computerNames);
   QDialog::accept();
-}
-
-void ServerConfigDialog::cancel()
-{
-  serverConfig().setUseExternalConfig(m_originalServerConfigIsExternal);
-  serverConfig().setConfigFile(m_originalServerConfigUsesExternalFile);
-  QDialog::reject();
 }
 
 void ServerConfigDialog::addHotkey()
@@ -367,7 +358,6 @@ void ServerConfigDialog::toggleExternalConfig(bool checked)
   ui->widgetExternalConfigControls->setEnabled(checked);
   ui->tabWidget->setTabEnabled(0, !checked);
   ui->tabWidget->setTabEnabled(1, !checked);
-  serverConfig().setUseExternalConfig(checked);
   setButtonBoxEnabledButtons();
 }
 
@@ -382,7 +372,6 @@ bool ServerConfigDialog::browseConfigFile()
 
   if (!fileName.isEmpty()) {
     ui->lineConfigFile->setText(fileName);
-    setServerConfig();
     return true;
   }
 
@@ -434,8 +423,6 @@ void ServerConfigDialog::loadFromConfig()
 void ServerConfigDialog::resetFromSettings()
 {
   m_serverConfig = m_originalServerConfig;
-  m_serverConfig.setConfigFile(m_originalServerConfigUsesExternalFile);
-  m_serverConfig.setUseExternalConfig(m_originalServerConfigIsExternal);
   loadFromConfig();
   if (ui->tabWidget->currentWidget() == ui->tabComputers) {
     ui->computerSetupView->reset();
@@ -470,7 +457,7 @@ void ServerConfigDialog::refreshControls()
 void ServerConfigDialog::initConnections() const
 {
   connect(m_buttonBox, &SettingsDialogButtonBox::accepted, this, &ServerConfigDialog::save);
-  connect(m_buttonBox, &SettingsDialogButtonBox::rejected, this, &ServerConfigDialog::cancel);
+  connect(m_buttonBox, &SettingsDialogButtonBox::rejected, this, &QDialog::reject);
   connect(m_buttonBox, &SettingsDialogButtonBox::reset, this, &ServerConfigDialog::resetFromSettings);
   connect(m_buttonBox, &SettingsDialogButtonBox::restoreDefault, this, &ServerConfigDialog::restoreFromDefaults);
   connect(ui->tabWidget, &QTabWidget::currentChanged, this, &ServerConfigDialog::setButtonBoxEnabledButtons);
@@ -508,7 +495,7 @@ void ServerConfigDialog::initConnections() const
   connect(ui->cbEnableClipboard, &QCheckBox::toggled, this, &ServerConfigDialog::toggleClipboard);
   connect(ui->btnBrowseConfigFile, &QPushButton::clicked, this, &ServerConfigDialog::browseConfigFile);
   connect(ui->groupExternalConfig, &QGroupBox::toggled, this, &ServerConfigDialog::toggleExternalConfig);
-  connect(ui->lineConfigFile, &QLineEdit::textChanged, this, &ServerConfigDialog::setServerConfig);
+  connect(ui->lineConfigFile, &QLineEdit::textChanged, this, &ServerConfigDialog::setButtonBoxEnabledButtons);
 
   connect(
       ui->sbClipboardSizeLimit, QOverload<int>::of(&QSpinBox::valueChanged), this,
@@ -568,17 +555,6 @@ void ServerConfigDialog::restoreFromDefaults()
   updateControls();
 }
 
-void ServerConfigDialog::setServerConfig()
-{
-  const auto configFile = ui->lineConfigFile->text();
-  if (!QFile::exists(configFile)) {
-    m_buttonBox->enableSave(false);
-    return;
-  }
-  serverConfig().setConfigFile(configFile);
-  setButtonBoxEnabledButtons();
-}
-
 bool ServerConfigDialog::addComputer(const QString &clientName, bool doSilent)
 {
   bool isAccepted = false;
@@ -596,8 +572,8 @@ bool ServerConfigDialog::addComputer(const QString &clientName, bool doSilent)
 
 bool ServerConfigDialog::isGeneralConfigModified() const
 {
-  return m_originalServerConfigIsExternal != Settings::value(Settings::Server::ExternalConfig).toBool() ||
-         m_originalServerConfigUsesExternalFile != Settings::value(Settings::Server::ExternalConfigFile).toString() ||
+  return ui->groupExternalConfig->isChecked() != m_originalServerConfig.useExternalConfig() ||
+         ui->lineConfigFile->text() != m_originalServerConfig.configFile() ||
          m_protocol != Settings::networkProtocol() ||
          m_enableClipboard != Settings::value(Settings::Server::EnableClipboard).toBool() ||
          m_clipboardSize != Settings::value(Settings::Server::ClipboardSize).toUInt() ||
