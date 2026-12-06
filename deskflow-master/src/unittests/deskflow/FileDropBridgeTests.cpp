@@ -18,6 +18,9 @@
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QtTest>
+#ifdef Q_OS_WIN
+#include "arch/win32/ArchMiscWindows.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -199,6 +202,10 @@ private:
 private Q_SLOTS:
   void initTestCase()
   {
+#ifdef Q_OS_WIN
+    // 与核心的 Arch::init() 一致，损坏的传输程序应报告启动错误，不能等待系统对话框。
+    ArchMiscWindows::init();
+#endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
   }
@@ -1823,6 +1830,16 @@ private Q_SLOTS:
     executor.execute(startCmd);
     QTRY_VERIFY_WITH_TIMEOUT(!executor.m_receiverDesired, 5000);
     QCOMPARE(executor.m_receiverRestartAttempt, 0);
+    QVERIFY(!executor.m_receiverProcess);
+
+    // 发送任务遇到同一个损坏组件时也应结束，不能占住整个发送队列。
+    deskflow::DropAgentCommand sendCmd{deskflow::DropAgentCommandType::SendFiles};
+    sendCmd.text = "127.0.0.1";
+    sendCmd.items = {broken.fileName().toStdString()};
+    sendCmd.authToken = "test-grant";
+    executor.execute(sendCmd);
+    QTRY_COMPARE_WITH_TIMEOUT(executor.overlayFor(false).phase(), deskflow::TransferStatusOverlay::Phase::Finished, 5000);
+    QVERIFY(!executor.hasActiveTransfers());
     qputenv("DESKSEND_LOCALSEND_CLI", QCoreApplication::applicationFilePath().toUtf8());
     executor.execute(startCmd);
     QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(healthy).size() > 0, 5000);
